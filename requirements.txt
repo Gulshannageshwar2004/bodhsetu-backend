@@ -36,7 +36,6 @@ pyasn1_modules==0.4.2
 pycparser==3.12
 pydantic==2.14.0
 pydantic_core==2.50.0
-pygame==2.6.1
 pyparsing==3.3.3
 python-dotenv==1.2.4
 python-multipart==0.0.33
