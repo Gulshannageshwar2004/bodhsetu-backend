@@ -1,12 +1,14 @@
-from fastapi import FastAPI, Depends, File, UploadFile, Request, Form
+from fastapi import FastAPI, Depends, File, UploadFile, Request, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+from sqlalchemy.orm.attributes import flag_modified
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
 from dotenv import load_dotenv
+from datetime import datetime
 import shutil
 import os
 import uuid
@@ -17,7 +19,26 @@ import models
 from database import engine, get_db
 
 load_dotenv()
+
+ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "gulasanak094@gmail.com").strip().lower()
+BACKEND_URL = os.getenv("BACKEND_URL", "https://bodhsetu-backend.onrender.com/api/auth/google/callback").rstrip("/")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://bodhsetu-backend.onrender.com/api/auth/google/callback").rstrip("/")
+
 models.Base.metadata.create_all(bind=engine)
+
+# ==========================================
+# 0. Safe DB Column Sync (Prevents UndefinedColumn)
+# ==========================================
+try:
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_image VARCHAR;"))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_premium BOOLEAN DEFAULT FALSE;"))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_plan VARCHAR DEFAULT 'Free User';"))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS reward_points INTEGER DEFAULT 0;"))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS downloads_count INTEGER DEFAULT 0;"))
+        conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS purchased_items JSON DEFAULT '[]'::json;"))
+except Exception as e:
+    print("DB Column Sync Warning:", e)
 
 app = FastAPI(title="BodhSetu API")
 
@@ -26,31 +47,40 @@ app = FastAPI(title="BodhSetu API")
 # ==========================================
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=[
+        "https://bodhsetu-backend.onrender.com/api/auth/google/callback",
+        "https://bodhsetu-frontend.vercel.app",
+        "https://www.bodhsetu.in",
+        "https://bodhsetu.in",
+        FRONTEND_URL,
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 app.add_middleware(
-    SessionMiddleware, 
+    SessionMiddleware,
     secret_key=os.getenv("SESSION_SECRET", "bodhsetu-super-secret-session-key")
 )
 
 # ==========================================
-# 2. Image & File Upload के लिए फोल्डर सेटअप
+# 2. Image & File Upload Directory Setup
 # ==========================================
 UPLOAD_DIR = "static/uploads/profiles"
 NOTES_DIR = "static/uploads/notes"
+BRANCH_NOTES_DIR = "static/uploads/branch_notes"
 BOOKS_PDF_DIR = "static/uploads/books/pdfs"
 BOOKS_THUMB_DIR = "static/uploads/books/thumbnails"
 
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-os.makedirs(NOTES_DIR, exist_ok=True) 
-os.makedirs(BOOKS_PDF_DIR, exist_ok=True)   
-os.makedirs(BOOKS_THUMB_DIR, exist_ok=True) 
+for folder in [UPLOAD_DIR, NOTES_DIR, BRANCH_NOTES_DIR, BOOKS_PDF_DIR, BOOKS_THUMB_DIR]:
+    os.makedirs(folder, exist_ok=True)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
+
+def verify_admin(admin_email: str | None):
+    if not admin_email or admin_email.strip().lower() != ADMIN_EMAIL:
+        raise HTTPException(status_code=403, detail="Unauthorized: Admin access only")
 
 # ==========================================
 # 3. OAuth Setup (Google & Facebook)
@@ -78,38 +108,37 @@ oauth.register(
 # ==========================================
 # 4. API Routes (Auth, Users & Profile)
 # ==========================================
-
 @app.get("/")
 def read_root():
     return {"status": "Success", "message": "BodhSetu Secure PostgreSQL Backend is Live!"}
 
 @app.get("/api/auth/google/login")
 async def google_login(request: Request):
-    redirect_uri = "http://localhost:8000/api/auth/google/callback"
+    redirect_uri = f"{BACKEND_URL}/api/auth/google/callback"
     return await oauth.google.authorize_redirect(request, redirect_uri, prompt="select_account")
 
 @app.get("/api/auth/google/callback")
 async def google_callback(request: Request, db: Session = Depends(get_db)):
     try:
         token = await oauth.google.authorize_access_token(request)
-        user_info = token.get('userinfo')
-        
+        user_info = token.get('userinfo') or {}
         email = user_info.get("email")
-        name = user_info.get("name")
+        name = user_info.get("name") or (email.split("@")[0] if email else "User")
 
-        existing_user = db.query(models.User).filter(models.User.email == email).first()
-        if not existing_user:
-            new_user = models.User(email=email, name=name)
-            db.add(new_user)
-            db.commit()
-            
-        return RedirectResponse(url=f"http://localhost:3000/?login=success&email={email}")
+        if email:
+            existing_user = db.query(models.User).filter(models.User.email == email).first()
+            if not existing_user:
+                new_user = models.User(email=email, name=name)
+                db.add(new_user)
+                db.commit()
+
+        return RedirectResponse(url=f"{FRONTEND_URL}/?login=success&email={email}")
     except Exception as e:
         return {"error": str(e)}
 
 @app.get("/api/auth/facebook/login")
 async def facebook_login(request: Request):
-    redirect_uri = "http://localhost:8000/api/auth/facebook/callback"
+    redirect_uri = f"{BACKEND_URL}/api/auth/facebook/callback"
     return await oauth.facebook.authorize_redirect(request, redirect_uri)
 
 @app.get("/api/auth/facebook/callback")
@@ -118,17 +147,17 @@ async def facebook_callback(request: Request, db: Session = Depends(get_db)):
         token = await oauth.facebook.authorize_access_token(request)
         resp = await oauth.facebook.get('me?fields=id,name,email,picture', token=token)
         user_info = resp.json()
-        
         email = user_info.get("email")
-        name = user_info.get("name")
-        
-        existing_user = db.query(models.User).filter(models.User.email == email).first()
-        if not existing_user:
-            new_user = models.User(email=email, name=name)
-            db.add(new_user)
-            db.commit()
-            
-        return RedirectResponse(url=f"http://localhost:3000/?login=success&email={email}")
+        name = user_info.get("name") or (email.split("@")[0] if email else "User")
+
+        if email:
+            existing_user = db.query(models.User).filter(models.User.email == email).first()
+            if not existing_user:
+                new_user = models.User(email=email, name=name)
+                db.add(new_user)
+                db.commit()
+
+        return RedirectResponse(url=f"{FRONTEND_URL}/?login=success&email={email}")
     except Exception as e:
         return {"error": str(e)}
 
@@ -139,44 +168,35 @@ async def upload_profile_image(file: UploadFile = File(...)):
     file_path = os.path.join(UPLOAD_DIR, new_filename)
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
-    image_url = f"http://localhost:8000/static/uploads/profiles/{new_filename}"
+    image_url = f"{BACKEND_URL}/static/uploads/profiles/{new_filename}"
     return {"message": "Upload successful", "image_url": image_url}
 
-
 # ======= DATABASE PROFILE, STATS & UPGRADE LOGIC =======
-
 @app.get("/api/user/profile/")
 def get_user_profile(email: str = None, db: Session = Depends(get_db)):
     if not email:
         return {"error": "Email is required"}
-        
-    # टेबल में नए कॉलम जोड़ना (अगर नहीं हैं तो)
-    try:
-        db.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_plan VARCHAR DEFAULT 'Free User'"))
-        db.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS downloads_count INTEGER DEFAULT 0"))
-        db.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS purchased_items JSON DEFAULT '[]'::json"))
-        db.commit()
-    except Exception:
-        db.rollback()
 
     user = db.query(models.User).filter(models.User.email == email).first()
-    
     if not user:
         return {"error": "User not found"}
-        
+
+    plan = getattr(user, 'subscription_plan', "Free User") or "Free User"
+    downloads = getattr(user, 'downloads_count', 0) or 0
+
     return {
         "id": user.id,
         "name": user.name,
         "email": user.email,
         "profile_image": getattr(user, 'profile_image', None),
         "subscription": {
-            "plan": getattr(user, 'subscription_plan', "Free User"),
-            "validity": "Lifetime Access" if getattr(user, 'subscription_plan', "Free User") == "Premium Plan" else "Valid till 31 Dec 2026"
+            "plan": plan,
+            "validity": "Lifetime Access" if plan == "Premium Plan" else "Valid till 31 Dec 2026"
         },
         "stats": {
-            "downloads": getattr(user, 'downloads_count', 0) or 0,
+            "downloads": downloads,
             "reviews": 0,
-            "points": (getattr(user, 'downloads_count', 0) or 0) * 10
+            "points": downloads * 10
         },
         "purchased_notes": getattr(user, 'purchased_items', []) or []
     }
@@ -187,69 +207,51 @@ class DownloadRequest(BaseModel):
     size: str
     type: str
 
-class DownloadRequest(BaseModel):
-    email: str
-    title: str
-    size: str
-    type: str
-
 @app.post("/api/user/record-download/")
 async def record_download(data: DownloadRequest, db: Session = Depends(get_db)):
     user = db.query(models.User).filter(models.User.email == data.email).first()
-    
     if not user:
         return {"error": "User not found"}
 
     try:
-        # 1. डाउनलोड काउंट बढ़ाएँ
         current_count = getattr(user, 'downloads_count', 0) or 0
         user.downloads_count = current_count + 1
-        
-        # 2. खरीदी गई लिस्ट में जोड़ें
+
         current_items = getattr(user, 'purchased_items', []) or []
-        
-        # चेक करें कि क्या यह फाइल पहले से है
-        already_downloaded = False
-        for item in current_items:
-            if isinstance(item, dict) and item.get('title') == data.title:
-                already_downloaded = True
-                break
-                
+        already_downloaded = any(
+            isinstance(item, dict) and item.get('title') == data.title
+            for item in current_items
+        )
+
         if not already_downloaded:
-            from datetime import datetime
             new_item = {
                 "title": data.title,
                 "size": data.size,
                 "time": datetime.now().strftime("%I:%M %p, %d %b"),
                 "type": data.type
             }
-            
-            # JSON को अपडेट करने का सुरक्षित तरीका
-            updated_items = list(current_items)
-            updated_items.insert(0, new_item)
-            
-            # SQLAlchemy को बताने के लिए कि JSON कॉलम बदल गया है
-            from sqlalchemy.orm.attributes import flag_modified
+            updated_items = [new_item] + list(current_items)
             user.purchased_items = updated_items
             flag_modified(user, "purchased_items")
 
         db.commit()
-        db.refresh(user) # डेटाबेस से ताज़ा डेटा लाएँ
-        
+        db.refresh(user)
         return {"message": "Download recorded successfully", "new_count": user.downloads_count}
-        
     except Exception as e:
         db.rollback()
-        print("Error saving download:", str(e))
         return {"error": str(e)}
 
 @app.post("/api/user/upgrade-premium/")
 def upgrade_user_premium(email: str = None, db: Session = Depends(get_db)):
-    if not email: return {"error": "Email required"}
+    if not email:
+        return {"error": "Email required"}
     user = db.query(models.User).filter(models.User.email == email).first()
     if user:
         try:
-            db.execute(text("UPDATE users SET subscription_plan = 'Premium Plan' WHERE id = :uid"), {"uid": user.id})
+            db.execute(
+                text("UPDATE users SET subscription_plan = 'Premium Plan', is_premium = TRUE WHERE id = :uid"),
+                {"uid": user.id}
+            )
             db.commit()
             return {"message": "Premium Activated in Database!"}
         except Exception as e:
@@ -269,22 +271,23 @@ async def update_user_name(email: str = None, new_name: str = None, db: Session 
     return {"error": "User not found"}
 
 # ==========================================
-# 5. Admin PDF Upload, Delete & Notes Route
+# 5. Admin OLD PDF Upload & Delete Route
 # ==========================================
-
 @app.post("/api/admin/upload-note/")
 async def admin_upload_note(
-    title: str = Form(...), 
-    subject: str = Form(...), 
+    title: str = Form(...),
+    subject: str = Form(...),
     category: str = Form(...),
     price: int = Form(...),
+    admin_email: str = Form(None),
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
+    verify_admin(admin_email)
     file_ext = file.filename.split(".")[-1]
     if file_ext.lower() != "pdf":
         return {"error": "Only PDF files are allowed"}
-        
+
     new_filename = f"{uuid.uuid4()}.pdf"
     file_path = os.path.join(NOTES_DIR, new_filename)
 
@@ -292,24 +295,23 @@ async def admin_upload_note(
         shutil.copyfileobj(file.file, buffer)
 
     file_size_mb = f"{round(os.path.getsize(file_path) / (1024 * 1024), 2)} MB"
-    
+
     new_note = models.NoteFile(
         title=title,
         subject=subject,
         category=category,
-        file_path=f"http://localhost:8000/static/uploads/notes/{new_filename}",
+        file_path=f"{BACKEND_URL}/static/uploads/notes/{new_filename}",
         file_size=file_size_mb,
         price=price
     )
-    
     db.add(new_note)
     db.commit()
     db.refresh(new_note)
-    
     return {"message": "PDF Uploaded Successfully", "note": new_note}
 
 @app.delete("/api/admin/delete-note/{note_id}")
-def delete_note(note_id: int, db: Session = Depends(get_db)):
+def delete_old_note(note_id: int, admin_email: str = None, db: Session = Depends(get_db)):
+    verify_admin(admin_email)
     note = db.query(models.NoteFile).filter(models.NoteFile.id == note_id).first()
     if note:
         db.delete(note)
@@ -322,20 +324,20 @@ def get_notes_by_subject(subject: str, db: Session = Depends(get_db)):
     notes = db.query(models.NoteFile).filter(models.NoteFile.subject == subject).all()
     return notes
 
-
 # ==========================================
-# 6. Admin Books Upload, Delete & Get Routes
+# 6. Admin Books Upload & Delete
 # ==========================================
-
 @app.post("/api/admin/upload-book/")
 async def admin_upload_book(
-    title: str = Form(...), 
+    title: str = Form(...),
     category: str = Form(...),
     price: int = Form(...),
+    admin_email: str = Form(None),
     thumbnail: UploadFile = File(...),
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
+    verify_admin(admin_email)
     thumb_ext = thumbnail.filename.split(".")[-1]
     new_thumb_name = f"{uuid.uuid4()}.{thumb_ext}"
     thumb_path = os.path.join(BOOKS_THUMB_DIR, new_thumb_name)
@@ -343,26 +345,26 @@ async def admin_upload_book(
         shutil.copyfileobj(thumbnail.file, buffer)
 
     pdf_ext = file.filename.split(".")[-1]
-    if pdf_ext.lower() != "pdf": return {"error": "Book must be a PDF file"}
+    if pdf_ext.lower() != "pdf":
+        return {"error": "Book must be a PDF file"}
     new_pdf_name = f"{uuid.uuid4()}.pdf"
     pdf_path = os.path.join(BOOKS_PDF_DIR, new_pdf_name)
     with open(pdf_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
     file_size_mb = f"{round(os.path.getsize(pdf_path) / (1024 * 1024), 2)} MB"
-    
+
     new_book = models.BookFile(
         title=title,
         category=category,
-        thumbnail_path=f"http://localhost:8000/static/uploads/books/thumbnails/{new_thumb_name}",
-        file_path=f"http://localhost:8000/static/uploads/books/pdfs/{new_pdf_name}",
+        thumbnail_path=f"{BACKEND_URL}/static/uploads/books/thumbnails/{new_thumb_name}",
+        file_path=f"{BACKEND_URL}/static/uploads/books/pdfs/{new_pdf_name}",
         file_size=file_size_mb,
         price=price
     )
     db.add(new_book)
     db.commit()
     db.refresh(new_book)
-    
     return {"message": "Book Uploaded Successfully", "book": new_book}
 
 @app.get("/api/books/{category}")
@@ -372,7 +374,8 @@ def get_books_by_category(category: str, db: Session = Depends(get_db)):
     return db.query(models.BookFile).filter(models.BookFile.category == category).all()
 
 @app.delete("/api/admin/delete-book/{book_id}")
-def delete_book(book_id: int, db: Session = Depends(get_db)):
+def delete_book(book_id: int, admin_email: str = None, db: Session = Depends(get_db)):
+    verify_admin(admin_email)
     book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
     if book:
         db.delete(book)
@@ -380,69 +383,123 @@ def delete_book(book_id: int, db: Session = Depends(get_db)):
         return {"message": "Book deleted successfully"}
     return {"error": "Not found"}
 
-    # Razorpay dashboard se test keys yahan dalein
-RAZORPAY_KEY_ID = "rzp_test_your_key_id" 
-RAZORPAY_KEY_SECRET = "your_key_secret"
+# ==========================================
+# 7. Razorpay Integration
+# ==========================================
+RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "rzp_test_your_key_id")
+RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "your_key_secret")
 
 rzp_client = razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
 
-# 1. Order Create API (Frontend isko call karega popup kholne se pehle)
 @app.post("/api/payment/create-order/")
 def create_payment_order(email: str, amount: int):
     try:
-        # Amount paise me hota hai (₹49 = 4900 paise)
-        order_amount = amount * 100 
+        order_amount = amount * 100
         order_currency = "INR"
-        
         order = rzp_client.order.create({
             "amount": order_amount,
             "currency": order_currency,
-            "receipt": f"receipt_{email}",
-            "payment_capture": 1 # Auto capture
+            "receipt": f"receipt_{uuid.uuid4().hex[:8]}",
+            "payment_capture": 1
         })
         return {"order_id": order["id"], "amount": order_amount}
     except Exception as e:
         return {"error": str(e)}
 
-# 2. Payment Verify API (Payment hone ke baad ye hit hoga)
 class VerifyPaymentRequest(BaseModel):
     email: str
     razorpay_payment_id: str
     razorpay_order_id: str
     razorpay_signature: str
     item_title: str
-    item_type: str # "premium", "note", ya "book"
+    item_type: str
 
 @app.post("/api/payment/verify/")
 def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
     try:
-        # Razorpay signature verify karna (Hackers se bachne ke liye)
         rzp_client.utility.verify_payment_signature({
             'razorpay_order_id': data.razorpay_order_id,
             'razorpay_payment_id': data.razorpay_payment_id,
             'razorpay_signature': data.razorpay_signature
         })
-        
-        # Agar verification pass ho gaya, toh DB update karein
+
         user = db.query(models.User).filter(models.User.email == data.email).first()
         if user:
             if data.item_type == "premium":
-                db.execute(text("UPDATE users SET subscription_plan = 'Premium Plan' WHERE id = :uid"), {"uid": user.id})
+                db.execute(
+                    text("UPDATE users SET subscription_plan = 'Premium Plan', is_premium = TRUE WHERE id = :uid"),
+                    {"uid": user.id}
+                )
             else:
-                # Single item ke liye history me add karein
                 current_items = getattr(user, 'purchased_items', []) or []
-                updated_items = list(current_items)
-                updated_items.insert(0, {"title": data.item_title, "type": data.item_type, "unlocked": True})
-                from sqlalchemy.orm.attributes import flag_modified
+                updated_items = [{"title": data.item_title, "type": data.item_type, "unlocked": True}] + list(current_items)
                 user.purchased_items = updated_items
                 flag_modified(user, "purchased_items")
-                
+
             db.commit()
             return {"message": "Payment Verified & Content Unlocked!"}
         return {"error": "User not found"}
-        
+
     except razorpay.errors.SignatureVerificationError:
         return {"error": "Fake Payment Detected. Signature Mismatch!"}
     except Exception as e:
         db.rollback()
         return {"error": str(e)}
+
+# ==========================================
+# 8. Freemium Branch Notes API (GET, PDF Upload, DELETE)
+# ==========================================
+@app.get("/api/branch-notes/{branch}/{type}")
+def get_branch_notes(branch: str, type: str, db: Session = Depends(get_db)):
+    is_premium = True if type.lower() == "premium" else False
+    notes = db.query(models.Note).filter(
+        models.Note.branch == branch.lower(),
+        models.Note.is_premium == is_premium
+    ).all()
+    return notes
+
+@app.post("/api/branch-notes/upload/")
+async def upload_branch_note_pdf(
+    title: str = Form(...),
+    branch: str = Form(...),
+    note_type: str = Form(...),  # "free" or "premium"
+    pages: int = Form(...),
+    admin_email: str = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db)
+):
+    verify_admin(admin_email)
+    file_ext = file.filename.split(".")[-1]
+    if file_ext.lower() != "pdf":
+        return {"error": "Only PDF files are allowed"}
+
+    new_filename = f"{uuid.uuid4()}.pdf"
+    file_path = os.path.join(BRANCH_NOTES_DIR, new_filename)
+    with open(file_path, "wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    file_size_mb = f"{round(os.path.getsize(file_path) / (1024 * 1024), 2)} MB"
+    is_premium = True if note_type.lower() == "premium" else False
+
+    new_note = models.Note(
+        title=title,
+        branch=branch.lower(),
+        is_premium=is_premium,
+        pages=pages,
+        file_size=file_size_mb,
+        pdf_link=f"{BACKEND_URL}/static/uploads/branch_notes/{new_filename}"
+    )
+    db.add(new_note)
+    db.commit()
+    db.refresh(new_note)
+    return new_note
+
+@app.delete("/api/branch-notes/{note_id}")
+def delete_branch_note(note_id: int, admin_email: str = None, db: Session = Depends(get_db)):
+    verify_admin(admin_email)
+    note = db.query(models.Note).filter(models.Note.id == note_id).first()
+    if note:
+        db.delete(note)
+        db.commit()
+        return {"message": "Note deleted successfully!"}
+    return {"error": "Note not found"}

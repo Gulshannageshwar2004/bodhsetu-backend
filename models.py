@@ -55,3 +55,20 @@ class BookFile(Base):
     file_size = Column(String)
     price = Column(Integer, default=99) 
     uploaded_by = Column(String, default="Admin")
+
+
+# For free notes and premium notes
+
+    from sqlalchemy import Column, Integer, String, Boolean
+# Agar pehle se Base import hai toh theek hai, warna database.py se import kar lena
+
+class Note(Base):
+    __tablename__ = "notes"
+    
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, index=True)
+    branch = Column(String, index=True) # jaise 'cse', 'ece'
+    is_premium = Column(Boolean, default=False)
+    pages = Column(Integer)
+    file_size = Column(String)
+    pdf_link = Column(String) # AWS S3 / Cloudinary / ya direct link
