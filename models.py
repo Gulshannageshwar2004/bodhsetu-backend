@@ -70,6 +70,7 @@ class Note(Base):
     branch = Column(String)
     is_premium = Column(Boolean, default=False)
     pages = Column(Integer, default=0)
-    price = Column(Integer, default=0)          # <-- YE LINE YAHAN ADD KARO
+    price = Column(Integer, default=0) 
+    thumbnail_path = Column(String, nullable=True)         # <-- YE LINE YAHAN ADD KARO
     file_size = Column(String)
     pdf_link = Column(String)

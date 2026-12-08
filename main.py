@@ -38,6 +38,7 @@ try:
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS downloads_count INTEGER DEFAULT 0;"))
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS purchased_items JSON DEFAULT '[]'::json;"))
         conn.execute(text(f"ALTER TABLE {models.Note.__tablename__} ADD COLUMN IF NOT EXISTS price INTEGER DEFAULT 0;"))
+        conn.execute(text(f"ALTER TABLE {models.Note.__tablename__} ADD COLUMN IF NOT EXISTS thumbnail_path VARCHAR;"))
 except Exception as e:
     print("DB Column Sync Warning:", e)
 
