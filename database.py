@@ -23,3 +23,9 @@ def get_db():
         yield db
     finally:
         db.close()
+
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+    pool_recycle=300
+)
