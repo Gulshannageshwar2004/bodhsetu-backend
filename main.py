@@ -21,8 +21,8 @@ from database import engine, get_db
 load_dotenv()
 
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "gulasanak094@gmail.com").strip().lower()
-BACKEND_URL = os.getenv("BACKEND_URL", "https://bodhsetu-backend.onrender.com/api/auth/google/callback").rstrip("/")
-FRONTEND_URL = os.getenv("FRONTEND_URL", "https://bodhsetu-backend.onrender.com/api/auth/google/callback").rstrip("/")
+BACKEND_URL = os.getenv("BACKEND_URL", "https://bodhsetu-backend.onrender.com").rstrip("/")
+FRONTEND_URL = os.getenv("FRONTEND_URL", "https://bodhsetu.in").rstrip("/")
 
 models.Base.metadata.create_all(bind=engine)
 
@@ -48,7 +48,6 @@ app = FastAPI(title="BodhSetu API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "https://bodhsetu-backend.onrender.com/api/auth/google/callback",
         "https://bodhsetu-frontend.vercel.app",
         "https://www.bodhsetu.in",
         "https://bodhsetu.in",
