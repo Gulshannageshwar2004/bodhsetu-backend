@@ -73,8 +73,9 @@ NOTES_DIR = "static/uploads/notes"
 BRANCH_NOTES_DIR = "static/uploads/branch_notes"
 BOOKS_PDF_DIR = "static/uploads/books/pdfs"
 BOOKS_THUMB_DIR = "static/uploads/books/thumbnails"
+BRANCH_NOTES_THUMB_DIR = "static/uploads/branch_notes/thumbnails"
 
-for folder in [UPLOAD_DIR, NOTES_DIR, BRANCH_NOTES_DIR, BOOKS_PDF_DIR, BOOKS_THUMB_DIR]:
+for folder in [UPLOAD_DIR, NOTES_DIR, BRANCH_NOTES_DIR, BOOKS_PDF_DIR, BOOKS_THUMB_DIR, BRANCH_NOTES_THUMB_DIR]:
     os.makedirs(folder, exist_ok=True)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -477,6 +478,7 @@ async def upload_branch_note_pdf(
     pages: int = Form(0),
     price: int = Form(0),
     admin_email: str = Form(...),
+    thumbnail: UploadFile | None = File(None),
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
@@ -491,6 +493,17 @@ async def upload_branch_note_pdf(
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
+        thumb_url = None
+        if thumbnail and thumbnail.filename:
+            thumb_ext = os.path.splitext(thumbnail.filename)[1].strip().lower()
+            if thumb_ext not in [".jpg", ".jpeg", ".png", ".webp", ".gif"]:
+                thumb_ext = ".jpg"
+            new_thumb_name = f"{uuid.uuid4()}{thumb_ext}"
+            thumb_path = os.path.join(BRANCH_NOTES_THUMB_DIR, new_thumb_name)
+            with open(thumb_path, "wb") as buffer:
+                shutil.copyfileobj(thumbnail.file, buffer)
+            thumb_url = f"{BACKEND_URL}/static/uploads/branch_notes/thumbnails/{new_thumb_name}"
+
         file_size_mb = f"{round(os.path.getsize(file_path) / (1024 * 1024), 2)} MB"
         is_premium = True if note_type.lower() == "premium" else False
 
@@ -504,6 +517,8 @@ async def upload_branch_note_pdf(
         }
         if hasattr(models.Note, "price"):
             note_kwargs["price"] = price if is_premium else 0
+        if hasattr(models.Note, "thumbnail_path"):
+            note_kwargs["thumbnail_path"] = thumb_url
 
         new_note = models.Note(**note_kwargs)
         db.add(new_note)
