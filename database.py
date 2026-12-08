@@ -10,8 +10,12 @@ load_dotenv()
 # .env से PostgreSQL का URL लेना
 SQLALCHEMY_DATABASE_URL = os.getenv("DATABASE_URL")
 
-# PostgreSQL कनेक्शन
-engine = create_engine(SQLALCHEMY_DATABASE_URL)
+# PostgreSQL कनेक्शन (Neon/Cloud SSL drop fix ke saath)
+engine = create_engine(
+    SQLALCHEMY_DATABASE_URL,
+    pool_pre_ping=True,
+    pool_recycle=300
+)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
@@ -23,9 +27,3 @@ def get_db():
         yield db
     finally:
         db.close()
-
-engine = create_engine(
-    DATABASE_URL,
-    pool_pre_ping=True,
-    pool_recycle=300
-)
