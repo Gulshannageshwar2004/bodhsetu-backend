@@ -63,12 +63,13 @@ class BookFile(Base):
 # Agar pehle se Base import hai toh theek hai, warna database.py se import kar lena
 
 class Note(Base):
-    __tablename__ = "notes"
-    
+    __tablename__ = "notes"  # (tumhari file mein jo bhi naam likha ho, use mat badalna)
+
     id = Column(Integer, primary_key=True, index=True)
-    title = Column(String, index=True)
-    branch = Column(String, index=True) # jaise 'cse', 'ece'
+    title = Column(String)
+    branch = Column(String)
     is_premium = Column(Boolean, default=False)
-    pages = Column(Integer)
+    pages = Column(Integer, default=0)
+    price = Column(Integer, default=0)          # <-- YE LINE YAHAN ADD KARO
     file_size = Column(String)
-    pdf_link = Column(String) # AWS S3 / Cloudinary / ya direct link
+    pdf_link = Column(String)

@@ -37,6 +37,7 @@ try:
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS reward_points INTEGER DEFAULT 0;"))
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS downloads_count INTEGER DEFAULT 0;"))
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS purchased_items JSON DEFAULT '[]'::json;"))
+        conn.execute(text(f"ALTER TABLE {models.Note.__tablename__} ADD COLUMN IF NOT EXISTS price INTEGER DEFAULT 0;"))
 except Exception as e:
     print("DB Column Sync Warning:", e)
 
@@ -472,36 +473,47 @@ async def upload_branch_note_pdf(
     title: str = Form(...),
     branch: str = Form(...),
     note_type: str = Form(...),  # "free" or "premium"
-    pages: int = Form(...),
+    pages: int = Form(0),
+    price: int = Form(0),
     admin_email: str = Form(...),
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
     verify_admin(admin_email)
-    file_ext = file.filename.split(".")[-1]
-    if file_ext.lower() != "pdf":
-        return {"error": "Only PDF files are allowed"}
+    try:
+        file_ext = os.path.splitext(file.filename or "")[1].strip().lower()
+        if file_ext != ".pdf" and file.content_type != "application/pdf":
+            return {"error": "Only PDF files are allowed"}
 
-    new_filename = f"{uuid.uuid4()}.pdf"
-    file_path = os.path.join(BRANCH_NOTES_DIR, new_filename)
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+        new_filename = f"{uuid.uuid4()}.pdf"
+        file_path = os.path.join(BRANCH_NOTES_DIR, new_filename)
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
 
-    file_size_mb = f"{round(os.path.getsize(file_path) / (1024 * 1024), 2)} MB"
-    is_premium = True if note_type.lower() == "premium" else False
+        file_size_mb = f"{round(os.path.getsize(file_path) / (1024 * 1024), 2)} MB"
+        is_premium = True if note_type.lower() == "premium" else False
 
-    new_note = models.Note(
-        title=title,
-        branch=branch.lower(),
-        is_premium=is_premium,
-        pages=pages,
-        file_size=file_size_mb,
-        pdf_link=f"{BACKEND_URL}/static/uploads/branch_notes/{new_filename}"
-    )
-    db.add(new_note)
-    db.commit()
-    db.refresh(new_note)
-    return new_note
+        note_kwargs = {
+            "title": title,
+            "branch": branch.lower(),
+            "is_premium": is_premium,
+            "pages": pages,
+            "file_size": file_size_mb,
+            "pdf_link": f"{BACKEND_URL}/static/uploads/branch_notes/{new_filename}",
+        }
+        if hasattr(models.Note, "price"):
+            note_kwargs["price"] = price if is_premium else 0
+
+        new_note = models.Note(**note_kwargs)
+        db.add(new_note)
+        db.commit()
+        db.refresh(new_note)
+        return new_note
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        return {"error": f"Upload error: {str(e)}"}
 
 @app.delete("/api/branch-notes/{note_id}")
 def delete_branch_note(note_id: int, admin_email: str = None, db: Session = Depends(get_db)):
