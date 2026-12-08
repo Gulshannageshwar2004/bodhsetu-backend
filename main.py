@@ -325,46 +325,56 @@ def get_notes_by_subject(subject: str, db: Session = Depends(get_db)):
 
 # ==========================================
 # 6. Admin Books Upload & Delete
-# ==========================================
 @app.post("/api/admin/upload-book/")
 async def admin_upload_book(
     title: str = Form(...),
     category: str = Form(...),
-    price: int = Form(...),
+    price: int = Form(0),
     admin_email: str = Form(None),
     thumbnail: UploadFile = File(...),
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
     verify_admin(admin_email)
-    thumb_ext = thumbnail.filename.split(".")[-1]
-    new_thumb_name = f"{uuid.uuid4()}.{thumb_ext}"
-    thumb_path = os.path.join(BOOKS_THUMB_DIR, new_thumb_name)
-    with open(thumb_path, "wb") as buffer:
-        shutil.copyfileobj(thumbnail.file, buffer)
+    try:
+        # Safe thumbnail extension (Hindi/English/uppercase sab chalega)
+        thumb_ext = os.path.splitext(thumbnail.filename or "")[1].strip().lower()
+        if thumb_ext not in [".jpg", ".jpeg", ".png", ".webp", ".gif"]:
+            thumb_ext = ".jpg"
+        new_thumb_name = f"{uuid.uuid4()}{thumb_ext}"
+        thumb_path = os.path.join(BOOKS_THUMB_DIR, new_thumb_name)
+        with open(thumb_path, "wb") as buffer:
+            shutil.copyfileobj(thumbnail.file, buffer)
 
-    pdf_ext = file.filename.split(".")[-1]
-    if pdf_ext.lower() != "pdf":
-        return {"error": "Book must be a PDF file"}
-    new_pdf_name = f"{uuid.uuid4()}.pdf"
-    pdf_path = os.path.join(BOOKS_PDF_DIR, new_pdf_name)
-    with open(pdf_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+        # Safe PDF check (Hindi ya English filename, .pdf ya .PDF sab chalega)
+        pdf_ext = os.path.splitext(file.filename or "")[1].strip().lower()
+        if pdf_ext != ".pdf" and file.content_type != "application/pdf":
+            return {"error": "Book must be a PDF file"}
 
-    file_size_mb = f"{round(os.path.getsize(pdf_path) / (1024 * 1024), 2)} MB"
+        new_pdf_name = f"{uuid.uuid4()}.pdf"
+        pdf_path = os.path.join(BOOKS_PDF_DIR, new_pdf_name)
+        with open(pdf_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
 
-    new_book = models.BookFile(
-        title=title,
-        category=category,
-        thumbnail_path=f"{BACKEND_URL}/static/uploads/books/thumbnails/{new_thumb_name}",
-        file_path=f"{BACKEND_URL}/static/uploads/books/pdfs/{new_pdf_name}",
-        file_size=file_size_mb,
-        price=price
-    )
-    db.add(new_book)
-    db.commit()
-    db.refresh(new_book)
-    return {"message": "Book Uploaded Successfully", "book": new_book}
+        file_size_mb = f"{round(os.path.getsize(pdf_path) / (1024 * 1024), 2)} MB"
+
+        new_book = models.BookFile(
+            title=title,
+            category=category,
+            thumbnail_path=f"{BACKEND_URL}/static/uploads/books/thumbnails/{new_thumb_name}",
+            file_path=f"{BACKEND_URL}/static/uploads/books/pdfs/{new_pdf_name}",
+            file_size=file_size_mb,
+            price=price
+        )
+        db.add(new_book)
+        db.commit()
+        db.refresh(new_book)
+        return {"message": "Book Uploaded Successfully", "book": new_book}
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        return {"error": f"Upload error: {str(e)}"}
 
 @app.get("/api/books/{category}")
 def get_books_by_category(category: str, db: Session = Depends(get_db)):
