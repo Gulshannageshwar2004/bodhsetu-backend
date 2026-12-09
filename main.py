@@ -1088,20 +1088,82 @@ async def upload_branch_note_pdf(
         return {"error": f"Upload error: {str(e)}"}
 
 
-@app.delete("/api/branch-notes/{note_id}")
-def delete_branch_note(note_id: int, request: Request, admin_email: str = None, db: Session = Depends(get_db)):
+@app.put("/api/branch-notes/{note_id}")
+async def update_branch_note(
+    note_id: int,
+    request: Request,
+    title: Optional[str] = Form(None),
+    pages: Optional[str] = Form(None),
+    price: Optional[str] = Form(None),
+    admin_email: Optional[str] = Form(None),
+    thumbnail_url: Optional[str] = Form(None),
+    thumbnail: Optional[UploadFile] = File(None),
+    file: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db)
+):
     verify_admin(request)
     note = db.query(models.Note).filter(models.Note.id == note_id).first()
-    if note:
-        pdf_ref = getattr(note, "pdf_link", "") or ""
-        if pdf_ref.startswith("private:"):
-            safe_remove_file(os.path.join(PRIVATE_PREMIUM_DIR, os.path.basename(pdf_ref.replace("private:", "", 1))))
-        elif pdf_ref:
-            safe_remove_file(os.path.join(BRANCH_NOTES_DIR, os.path.basename(pdf_ref)))
-        old_thumb = getattr(note, "thumbnail_path", None)
-        if old_thumb and "/static/uploads/" in old_thumb:
-            safe_remove_file(os.path.join(BRANCH_NOTES_THUMB_DIR, os.path.basename(old_thumb)))
-        db.delete(note)
+    if not note:
+        return {"error": "Note not found"}
+
+    try:
+        if title and title.strip():
+            note.title = title.strip()
+
+        if pages is not None and str(pages).strip().isdigit():
+            note.pages = int(str(pages).strip())
+
+        if price is not None and str(price).strip().isdigit() and hasattr(models.Note, "price"):
+            note.price = int(str(price).strip()) if bool(getattr(note, "is_premium", False)) else 0
+
+        # Thumbnail update (2 MB tak database mein permanently save hoga)
+        if thumbnail and thumbnail.filename:
+            old_thumb = getattr(note, "thumbnail_path", None)
+            if old_thumb and "/static/uploads/" in old_thumb:
+                safe_remove_file(os.path.join(BRANCH_NOTES_THUMB_DIR, os.path.basename(old_thumb)))
+            if hasattr(models.Note, "thumbnail_path"):
+                note.thumbnail_path = await _save_thumbnail_permanent(
+                    thumbnail, BRANCH_NOTES_THUMB_DIR, "branch_notes/thumbnails"
+                )
+        elif thumbnail_url and thumbnail_url.strip():
+            if hasattr(models.Note, "thumbnail_path"):
+                note.thumbnail_path = thumbnail_url.strip()
+
+        # Optional: agar PDF bhi replace karna ho (Premium private folder mein hi rahega)
+        if file and file.filename:
+            file_ext = os.path.splitext(file.filename or "")[1].strip().lower()
+            if file_ext != ".pdf" and file.content_type != "application/pdf":
+                return {"error": "Only PDF files are allowed"}
+
+            is_premium = bool(getattr(note, "is_premium", False))
+            new_filename = f"{uuid.uuid4()}.pdf"
+
+            if is_premium:
+                os.makedirs(PRIVATE_PREMIUM_DIR, exist_ok=True)
+                file_path = os.path.join(PRIVATE_PREMIUM_DIR, new_filename)
+                stored_pdf_link = f"private:{new_filename}"
+            else:
+                os.makedirs(BRANCH_NOTES_DIR, exist_ok=True)
+                file_path = os.path.join(BRANCH_NOTES_DIR, new_filename)
+                stored_pdf_link = f"{BACKEND_URL}/static/uploads/branch_notes/{new_filename}"
+
+            with open(file_path, "wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
+
+            old_pdf = getattr(note, "pdf_link", "") or ""
+            if old_pdf.startswith("private:"):
+                safe_remove_file(os.path.join(PRIVATE_PREMIUM_DIR, os.path.basename(old_pdf.replace("private:", "", 1))))
+            elif old_pdf and "/static/uploads/" in old_pdf:
+                safe_remove_file(os.path.join(BRANCH_NOTES_DIR, os.path.basename(old_pdf)))
+
+            note.pdf_link = stored_pdf_link
+            note.file_size = f"{round(os.path.getsize(file_path) / (1024 * 1024), 2)} MB"
+
         db.commit()
-        return {"message": "Note deleted successfully!"}
-    return {"error": "Note not found"}
+        db.refresh(note)
+        return {"message": "Note Updated Successfully", "note": serialize_branch_note(note)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        return {"error": f"Update error: {str(e)}"}
