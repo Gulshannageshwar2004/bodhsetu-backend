@@ -10,6 +10,7 @@ from authlib.integrations.starlette_client import OAuth
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
 from urllib.parse import urlencode, urlparse
+from typing import Optional
 import shutil
 import os
 import re
@@ -52,9 +53,17 @@ try:
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS downloads_count INTEGER DEFAULT 0;"))
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS purchased_items JSON DEFAULT '[]'::json;"))
         conn.execute(text(f"ALTER TABLE {models.Note.__tablename__} ADD COLUMN IF NOT EXISTS price INTEGER DEFAULT 0;"))
-        conn.execute(text(f"ALTER TABLE {models.Note.__tablename__} ADD COLUMN IF NOT EXISTS thumbnail_path VARCHAR;"))
+        conn.execute(text(f"ALTER TABLE {models.Note.__tablename__} ADD COLUMN IF NOT EXISTS thumbnail_path TEXT;"))
 except Exception as e:
     print("DB Column Sync Warning:", e)
+
+# Ensure thumbnail columns can safely store permanent Base64 images on PostgreSQL
+for tbl in [models.BookFile.__tablename__, models.Note.__tablename__]:
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(f"ALTER TABLE {tbl} ALTER COLUMN thumbnail_path TYPE TEXT;"))
+    except Exception:
+        pass
 
 app = FastAPI(title="BodhSetu API")
 
@@ -122,7 +131,7 @@ def create_auth_token(email: str) -> str:
     return f"{payload_b64}.{signature}"
 
 
-def verify_auth_token(token: str | None) -> str | None:
+def verify_auth_token(token: Optional[str]) -> Optional[str]:
     if not token or "." not in token:
         return None
     try:
@@ -138,7 +147,7 @@ def verify_auth_token(token: str | None) -> str | None:
         return None
 
 
-def get_verified_email(request: Request, query_token: str | None = None) -> str | None:
+def get_verified_email(request: Request, query_token: Optional[str] = None) -> Optional[str]:
     auth_header = request.headers.get("authorization", "")
     token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else None
     if not token and query_token:
@@ -153,7 +162,7 @@ def verify_admin(request: Request) -> str:
     return verified_email
 
 
-def get_user_by_email(db: Session, email: str | None):
+def get_user_by_email(db: Session, email: Optional[str]):
     if not email:
         return None
     return db.query(models.User).filter(
@@ -161,7 +170,7 @@ def get_user_by_email(db: Session, email: str | None):
     ).first()
 
 
-def get_user_premium_expiry(db: Session, user_id: int) -> datetime | None:
+def get_user_premium_expiry(db: Session, user_id: int) -> Optional[datetime]:
     try:
         row = db.execute(
             text("SELECT premium_expires_at FROM users WHERE id = :uid"),
@@ -172,7 +181,7 @@ def get_user_premium_expiry(db: Session, user_id: int) -> datetime | None:
         return None
 
 
-def user_has_active_premium(db: Session, user: models.User | None) -> bool:
+def user_has_active_premium(db: Session, user: Optional[models.User]) -> bool:
     if not user:
         return False
     plan = (getattr(user, "subscription_plan", "") or "").strip().lower()
@@ -202,12 +211,100 @@ def serialize_branch_note(note: models.Note) -> dict:
     }
 
 
-def safe_remove_file(path: str | None):
-    if path and os.path.exists(path):
-        try:
+def safe_remove_file(path: Optional[str]):
+    if not path:
+        return
+    try:
+        if os.path.exists(path):
             os.remove(path)
-        except Exception:
-            pass
+    except Exception:
+        pass
+
+
+async def _save_thumbnail_permanent(
+    thumbnail: UploadFile,
+    fallback_dir: str,
+    url_subpath: str
+) -> str:
+    thumb_ext = os.path.splitext(thumbnail.filename or "")[1].strip().lower()
+    mime_map = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }
+    if thumb_ext not in mime_map:
+        thumb_ext = ".jpg"
+
+    thumb_bytes = await thumbnail.read()
+
+    # Save images <= 2 MB directly in PostgreSQL as Base64 so Render redeploys never wipe them
+    if thumb_bytes and len(thumb_bytes) <= 2 * 1024 * 1024:
+        b64 = base64.b64encode(thumb_bytes).decode("utf-8")
+        return f"data:{mime_map[thumb_ext]};base64,{b64}"
+
+    os.makedirs(fallback_dir, exist_ok=True)
+    new_thumb_name = f"{uuid.uuid4()}{thumb_ext}"
+    thumb_path = os.path.join(fallback_dir, new_thumb_name)
+    with open(thumb_path, "wb") as buffer:
+        buffer.write(thumb_bytes)
+    return f"{BACKEND_URL}/static/uploads/{url_subpath}/{new_thumb_name}"
+
+
+def resolve_download_item(db: Session, item: dict) -> dict:
+    """Ensure every item in Recent Downloads has a clickable PDF URL (including older entries)."""
+    enriched = dict(item)
+    existing_url = (enriched.get("url") or enriched.get("file_url") or enriched.get("file_path") or "").strip()
+    if existing_url:
+        enriched["url"] = existing_url
+        return enriched
+
+    raw_title = (enriched.get("title") or "").strip()
+    if not raw_title:
+        return enriched
+
+    clean_title = re.sub(r"\.pdf$", "", raw_title, flags=re.IGNORECASE).strip()
+    candidates = [raw_title.lower()]
+    if clean_title and clean_title.lower() != raw_title.lower():
+        candidates.append(clean_title.lower())
+
+    try:
+        # 1. Check Books Library
+        book = db.query(models.BookFile).filter(
+            func.lower(models.BookFile.title).in_(candidates)
+        ).first()
+        if book and getattr(book, "file_path", None):
+            enriched["url"] = book.file_path
+            enriched["is_premium"] = False
+            return enriched
+
+        # 2. Check Branch Notes (Free & Premium)
+        note = db.query(models.Note).filter(
+            func.lower(models.Note.title).in_(candidates)
+        ).first()
+        if note:
+            is_prem = bool(getattr(note, "is_premium", False))
+            enriched["note_id"] = note.id
+            enriched["is_premium"] = is_prem
+            if is_prem:
+                enriched["url"] = f"{BACKEND_URL}/api/branch-notes/download/{note.id}"
+            else:
+                enriched["url"] = getattr(note, "pdf_link", None) or f"{BACKEND_URL}/api/branch-notes/download/{note.id}"
+            return enriched
+
+        # 3. Check Old Subject NoteFiles
+        old_note = db.query(models.NoteFile).filter(
+            func.lower(models.NoteFile.title).in_(candidates)
+        ).first()
+        if old_note and getattr(old_note, "file_path", None):
+            enriched["url"] = old_note.file_path
+            enriched["is_premium"] = False
+            return enriched
+    except Exception:
+        pass
+
+    return enriched
 
 
 # ==========================================
@@ -326,7 +423,7 @@ def get_current_user_auth(request: Request):
 @app.post("/api/upload-profile/")
 async def upload_profile_image(
     file: UploadFile = File(...),
-    email: str | None = Form(None),
+    email: Optional[str] = Form(None),
     db: Session = Depends(get_db)
 ):
     ext = os.path.splitext(file.filename or "")[1].strip().lower()
@@ -373,6 +470,12 @@ def get_user_profile(email: str = None, db: Session = Depends(get_db)):
     else:
         validity_text = "Free Access (Books & Short Notes)"
 
+    raw_items = getattr(user, 'purchased_items', []) or []
+    enriched_items = [
+        resolve_download_item(db, item) if isinstance(item, dict) else item
+        for item in raw_items
+    ]
+
     return {
         "id": user.id,
         "name": user.name,
@@ -388,7 +491,7 @@ def get_user_profile(email: str = None, db: Session = Depends(get_db)):
             "reviews": 0,
             "points": downloads * 10
         },
-        "purchased_notes": getattr(user, 'purchased_items', []) or []
+        "purchased_notes": enriched_items
     }
 
 
@@ -397,6 +500,11 @@ class DownloadRequest(BaseModel):
     title: str
     size: str
     type: str
+    url: Optional[str] = None
+    file_url: Optional[str] = None
+    file_path: Optional[str] = None
+    note_id: Optional[int] = None
+    is_premium: Optional[bool] = False
 
 
 @app.post("/api/user/record-download/")
@@ -409,22 +517,49 @@ async def record_download(data: DownloadRequest, db: Session = Depends(get_db)):
         current_count = getattr(user, 'downloads_count', 0) or 0
         user.downloads_count = current_count + 1
 
-        current_items = getattr(user, 'purchased_items', []) or []
-        already_downloaded = any(
-            isinstance(item, dict) and item.get('title') == data.title
-            for item in current_items
+        resolved_url = (data.url or data.file_url or data.file_path or "").strip() or None
+        current_items = list(getattr(user, 'purchased_items', []) or [])
+        norm_title = data.title.strip().lower()
+
+        existing_idx = next(
+            (
+                idx for idx, item in enumerate(current_items)
+                if isinstance(item, dict) and (item.get("title") or "").strip().lower() == norm_title
+            ),
+            None
         )
 
-        if not already_downloaded:
+        now_str = datetime.now().strftime("%I:%M %p, %d %b")
+
+        if existing_idx is not None:
+            existing_item = dict(current_items.pop(existing_idx))
+            existing_item["time"] = now_str
+            if data.size:
+                existing_item["size"] = data.size
+            if resolved_url:
+                existing_item["url"] = resolved_url
+            if data.note_id is not None:
+                existing_item["note_id"] = data.note_id
+            if data.is_premium:
+                existing_item["is_premium"] = True
+            updated_items = [existing_item] + current_items
+        else:
             new_item = {
-                "title": data.title,
+                "title": data.title.strip(),
                 "size": data.size,
-                "time": datetime.now().strftime("%I:%M %p, %d %b"),
-                "type": data.type
+                "time": now_str,
+                "type": data.type,
             }
-            updated_items = [new_item] + list(current_items)
-            user.purchased_items = updated_items
-            flag_modified(user, "purchased_items")
+            if resolved_url:
+                new_item["url"] = resolved_url
+            if data.note_id is not None:
+                new_item["note_id"] = data.note_id
+            if data.is_premium:
+                new_item["is_premium"] = True
+            updated_items = [new_item] + current_items
+
+        user.purchased_items = updated_items
+        flag_modified(user, "purchased_items")
 
         db.commit()
         db.refresh(user)
@@ -481,7 +616,7 @@ async def admin_upload_note(
     subject: str = Form(...),
     category: str = Form(...),
     price: int = Form(...),
-    admin_email: str = Form(None),
+    admin_email: Optional[str] = Form(None),
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
@@ -530,7 +665,7 @@ def get_notes_by_subject(subject: str, db: Session = Depends(get_db)):
 
 
 # ==========================================
-# 6. Admin Books Upload & Delete (100% Free)
+# 6. Admin Books Upload, Update & Delete (100% Free)
 # ==========================================
 @app.post("/api/admin/upload-book/")
 async def admin_upload_book(
@@ -538,25 +673,25 @@ async def admin_upload_book(
     title: str = Form(...),
     category: str = Form(...),
     price: int = Form(0),
-    admin_email: str = Form(None),
-    thumbnail: UploadFile = File(...),
+    admin_email: Optional[str] = Form(None),
+    thumbnail_url: Optional[str] = Form(None),
+    thumbnail: Optional[UploadFile] = File(None),
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
     verify_admin(request)
     try:
-        thumb_ext = os.path.splitext(thumbnail.filename or "")[1].strip().lower()
-        if thumb_ext not in [".jpg", ".jpeg", ".png", ".webp", ".gif"]:
-            thumb_ext = ".jpg"
-        new_thumb_name = f"{uuid.uuid4()}{thumb_ext}"
-        thumb_path = os.path.join(BOOKS_THUMB_DIR, new_thumb_name)
-        with open(thumb_path, "wb") as buffer:
-            shutil.copyfileobj(thumbnail.file, buffer)
+        final_thumb_path = ""
+        if thumbnail and thumbnail.filename:
+            final_thumb_path = await _save_thumbnail_permanent(thumbnail, BOOKS_THUMB_DIR, "books/thumbnails")
+        elif thumbnail_url and thumbnail_url.strip():
+            final_thumb_path = thumbnail_url.strip()
 
         pdf_ext = os.path.splitext(file.filename or "")[1].strip().lower()
         if pdf_ext != ".pdf" and file.content_type != "application/pdf":
             return {"error": "Book must be a PDF file"}
 
+        os.makedirs(BOOKS_PDF_DIR, exist_ok=True)
         new_pdf_name = f"{uuid.uuid4()}.pdf"
         pdf_path = os.path.join(BOOKS_PDF_DIR, new_pdf_name)
         with open(pdf_path, "wb") as buffer:
@@ -567,7 +702,7 @@ async def admin_upload_book(
         new_book = models.BookFile(
             title=title.strip(),
             category=category,
-            thumbnail_path=f"{BACKEND_URL}/static/uploads/books/thumbnails/{new_thumb_name}",
+            thumbnail_path=final_thumb_path,
             file_path=f"{BACKEND_URL}/static/uploads/books/pdfs/{new_pdf_name}",
             file_size=file_size_mb,
             price=0  # Books are always 100% Free
@@ -585,9 +720,70 @@ async def admin_upload_book(
 
 @app.get("/api/books/{category}")
 def get_books_by_category(category: str, db: Session = Depends(get_db)):
-    if category == "all":
+    if category.strip().lower() == "all":
         return db.query(models.BookFile).all()
     return db.query(models.BookFile).filter(models.BookFile.category == category).all()
+
+
+@app.put("/api/admin/update-book/{book_id}")
+async def update_book(
+    book_id: int,
+    request: Request,
+    title: Optional[str] = Form(None),
+    category: Optional[str] = Form(None),
+    admin_email: Optional[str] = Form(None),
+    thumbnail_url: Optional[str] = Form(None),
+    thumbnail: Optional[UploadFile] = File(None),
+    file: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db)
+):
+    verify_admin(request)
+    book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
+    if not book:
+        return {"error": "Book not found"}
+
+    try:
+        if title and title.strip():
+            book.title = title.strip()
+        if category and category.strip():
+            book.category = category.strip()
+
+        # Thumbnail update (file upload ya direct image URL)
+        if thumbnail and thumbnail.filename:
+            old_thumb = getattr(book, "thumbnail_path", None)
+            if old_thumb and "/static/uploads/" in old_thumb:
+                safe_remove_file(os.path.join(BOOKS_THUMB_DIR, os.path.basename(old_thumb)))
+            book.thumbnail_path = await _save_thumbnail_permanent(thumbnail, BOOKS_THUMB_DIR, "books/thumbnails")
+        elif thumbnail_url and thumbnail_url.strip():
+            book.thumbnail_path = thumbnail_url.strip()
+
+        # Optional: agar PDF bhi badalna ho
+        if file and file.filename:
+            pdf_ext = os.path.splitext(file.filename or "")[1].strip().lower()
+            if pdf_ext != ".pdf" and file.content_type != "application/pdf":
+                return {"error": "Book must be a PDF file"}
+
+            os.makedirs(BOOKS_PDF_DIR, exist_ok=True)
+            new_pdf_name = f"{uuid.uuid4()}.pdf"
+            pdf_path = os.path.join(BOOKS_PDF_DIR, new_pdf_name)
+            with open(pdf_path, "wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
+
+            old_pdf = getattr(book, "file_path", None)
+            if old_pdf and "/static/uploads/" in old_pdf:
+                safe_remove_file(os.path.join(BOOKS_PDF_DIR, os.path.basename(old_pdf)))
+
+            book.file_path = f"{BACKEND_URL}/static/uploads/books/pdfs/{new_pdf_name}"
+            book.file_size = f"{round(os.path.getsize(pdf_path) / (1024 * 1024), 2)} MB"
+
+        db.commit()
+        db.refresh(book)
+        return {"message": "Book Updated Successfully", "book": book}
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        return {"error": f"Update error: {str(e)}"}
 
 
 @app.delete("/api/admin/delete-book/{book_id}")
@@ -595,9 +791,9 @@ def delete_book(book_id: int, request: Request, admin_email: str = None, db: Ses
     verify_admin(request)
     book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
     if book:
-        if getattr(book, "file_path", None):
+        if getattr(book, "file_path", None) and "/static/uploads/" in book.file_path:
             safe_remove_file(os.path.join(BOOKS_PDF_DIR, os.path.basename(book.file_path)))
-        if getattr(book, "thumbnail_path", None):
+        if getattr(book, "thumbnail_path", None) and "/static/uploads/" in book.thumbnail_path:
             safe_remove_file(os.path.join(BOOKS_THUMB_DIR, os.path.basename(book.thumbnail_path)))
         db.delete(book)
         db.commit()
@@ -621,7 +817,7 @@ def get_razorpay_client():
     return razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
 
 
-def resolve_expected_price(db: Session, item_type: str, item_title: str | None, fallback_amount: int = 0) -> int:
+def resolve_expected_price(db: Session, item_type: str, item_title: Optional[str], fallback_amount: int = 0) -> int:
     t = (item_type or "").strip().lower()
     if t == "premium":
         return YEARLY_PREMIUM_PRICE
@@ -644,7 +840,7 @@ def create_payment_order(
     email: str,
     amount: int = 0,
     item_type: str = "",
-    item_title: str | None = None,
+    item_title: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
     try:
@@ -727,14 +923,23 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
                 for item in current_items
             )
             if not already_unlocked:
-                updated_items = [{
+                matched_note = db.query(models.Note).filter(
+                    func.lower(models.Note.title) == norm_title
+                ).first()
+                new_purchase = {
                     "title": data.item_title.strip(),
                     "type": data.item_type,
                     "unlocked": True,
                     "payment_id": data.razorpay_payment_id,
                     "time": datetime.now().strftime("%I:%M %p, %d %b"),
-                    "size": "HD PDF",
-                }] + list(current_items)
+                    "size": getattr(matched_note, "file_size", None) or "HD PDF",
+                }
+                if matched_note:
+                    new_purchase["note_id"] = matched_note.id
+                    new_purchase["is_premium"] = bool(getattr(matched_note, "is_premium", True))
+                    new_purchase["url"] = f"{BACKEND_URL}/api/branch-notes/download/{matched_note.id}"
+
+                updated_items = [new_purchase] + list(current_items)
                 user.purchased_items = updated_items
                 flag_modified(user, "purchased_items")
 
@@ -757,7 +962,7 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
 def download_branch_note(
     note_id: int,
     request: Request,
-    token: str | None = None,
+    token: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
     note = db.query(models.Note).filter(models.Note.id == note_id).first()
@@ -826,8 +1031,8 @@ async def upload_branch_note_pdf(
     note_type: str = Form(...),  # "free" or "premium"
     pages: int = Form(0),
     price: int = Form(0),
-    admin_email: str = Form(None),
-    thumbnail: UploadFile | None = File(None),
+    admin_email: Optional[str] = Form(None),
+    thumbnail: Optional[UploadFile] = File(None),
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
@@ -853,14 +1058,7 @@ async def upload_branch_note_pdf(
 
         thumb_url = None
         if thumbnail and thumbnail.filename:
-            thumb_ext = os.path.splitext(thumbnail.filename)[1].strip().lower()
-            if thumb_ext not in [".jpg", ".jpeg", ".png", ".webp", ".gif"]:
-                thumb_ext = ".jpg"
-            new_thumb_name = f"{uuid.uuid4()}{thumb_ext}"
-            thumb_path = os.path.join(BRANCH_NOTES_THUMB_DIR, new_thumb_name)
-            with open(thumb_path, "wb") as buffer:
-                shutil.copyfileobj(thumbnail.file, buffer)
-            thumb_url = f"{BACKEND_URL}/static/uploads/branch_notes/thumbnails/{new_thumb_name}"
+            thumb_url = await _save_thumbnail_permanent(thumbnail, BRANCH_NOTES_THUMB_DIR, "branch_notes/thumbnails")
 
         file_size_mb = f"{round(os.path.getsize(file_path) / (1024 * 1024), 2)} MB"
         final_price = (price if price > 0 else DEFAULT_HD_NOTE_PRICE) if is_premium else 0
@@ -900,8 +1098,9 @@ def delete_branch_note(note_id: int, request: Request, admin_email: str = None, 
             safe_remove_file(os.path.join(PRIVATE_PREMIUM_DIR, os.path.basename(pdf_ref.replace("private:", "", 1))))
         elif pdf_ref:
             safe_remove_file(os.path.join(BRANCH_NOTES_DIR, os.path.basename(pdf_ref)))
-        if getattr(note, "thumbnail_path", None):
-            safe_remove_file(os.path.join(BRANCH_NOTES_THUMB_DIR, os.path.basename(note.thumbnail_path)))
+        old_thumb = getattr(note, "thumbnail_path", None)
+        if old_thumb and "/static/uploads/" in old_thumb:
+            safe_remove_file(os.path.join(BRANCH_NOTES_THUMB_DIR, os.path.basename(old_thumb)))
         db.delete(note)
         db.commit()
         return {"message": "Note deleted successfully!"}
