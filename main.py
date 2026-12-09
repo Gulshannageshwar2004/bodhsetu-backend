@@ -27,8 +27,8 @@ ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "gulasanak094@gmail.com").strip().lower()
 BACKEND_URL = os.getenv("BACKEND_URL", "https://bodhsetu-backend.onrender.com").rstrip("/")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://www.bodhsetu.in").rstrip("/")
 
-YEARLY_PREMIUM_PRICE = 2000
-DEFAULT_HD_NOTE_PRICE = 59
+YEARLY_PREMIUM_PRICE = 499
+DEFAULT_HD_NOTE_PRICE = 49
 
 ALLOWED_FRONTEND_ORIGINS = {
     "https://bodhsetu.in",
