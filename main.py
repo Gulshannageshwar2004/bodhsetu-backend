@@ -266,6 +266,8 @@ def _local_file_exists(url_or_ref: Optional[str]) -> bool:
     if "/static/uploads/notes/" in ref:
         return os.path.exists(os.path.join(NOTES_DIR, os.path.basename(ref)))
     return ref.startswith("http://") or ref.startswith("https://")
+    if "/static/uploads/pyqs/" in ref:
+        return os.path.exists(os.path.join(PYQ_DIR, os.path.basename(ref)))
 
 
 def resolve_download_item(db: Session, item: dict) -> dict:
@@ -1218,3 +1220,190 @@ def delete_branch_note(note_id: int, request: Request, admin_email: str = None, 
         db.commit()
         return {"message": "Note deleted successfully!"}
     return {"error": "Note not found"}
+
+    # ==========================================
+# 9. Free PYQ Papers API (Admin Upload, Edit, Delete — 100% Secured)
+# ==========================================
+from sqlalchemy import Column, Integer, String
+
+PYQ_DIR = "static/uploads/pyqs"
+os.makedirs(PYQ_DIR, exist_ok=True)
+
+
+class PyqFile(models.Base):
+    __tablename__ = "pyq_files"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, nullable=False)
+    state_code = Column(String, index=True, nullable=False)
+    college_id = Column(String, index=True, nullable=False)
+    branch = Column(String, index=True, nullable=False)
+    semester = Column(String, index=True, nullable=False)
+    exam_year = Column(String, default="")
+    subject_code = Column(String, default="")
+    file_path = Column(String, nullable=False)
+    file_size = Column(String, default="PDF")
+
+
+try:
+    PyqFile.__table__.create(bind=engine, checkfirst=True)
+except Exception as e:
+    print("PYQ Table Sync Warning:", e)
+
+
+def serialize_pyq(p: PyqFile) -> dict:
+    return {
+        "id": p.id,
+        "title": p.title,
+        "state_code": p.state_code,
+        "college_id": p.college_id,
+        "branch": p.branch,
+        "semester": p.semester,
+        "exam_year": p.exam_year or "",
+        "subject_code": p.subject_code or "",
+        "file_path": p.file_path,
+        "file_size": p.file_size or "PDF",
+        "price": 0,  # PYQs are always 100% Free
+    }
+
+
+@app.get("/api/pyqs/")
+def get_pyqs(
+    state_code: Optional[str] = None,
+    college_id: Optional[str] = None,
+    branch: Optional[str] = None,
+    semester: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    query = db.query(PyqFile)
+    if state_code and state_code.strip():
+        query = query.filter(func.lower(PyqFile.state_code) == state_code.strip().lower())
+    if college_id and college_id.strip():
+        query = query.filter(func.lower(PyqFile.college_id) == college_id.strip().lower())
+    if branch and branch.strip() and branch.strip().lower() != "all":
+        query = query.filter(func.lower(PyqFile.branch) == branch.strip().lower())
+    if semester and semester.strip() and semester.strip().lower() not in ("all", "all sem"):
+        query = query.filter(func.lower(PyqFile.semester) == semester.strip().lower())
+
+    items = query.order_by(PyqFile.id.desc()).all()
+    return [serialize_pyq(p) for p in items]
+
+
+@app.post("/api/admin/pyqs/upload/")
+async def admin_upload_pyq(
+    request: Request,
+    title: str = Form(...),
+    state_code: str = Form(...),
+    college_id: str = Form(...),
+    branch: str = Form(...),
+    semester: str = Form(...),
+    exam_year: Optional[str] = Form(""),
+    subject_code: Optional[str] = Form(""),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db)
+):
+    verify_admin(request)
+    try:
+        pdf_ext = os.path.splitext(file.filename or "")[1].strip().lower()
+        if pdf_ext != ".pdf" and file.content_type != "application/pdf":
+            return {"error": "Only PDF files are allowed"}
+
+        os.makedirs(PYQ_DIR, exist_ok=True)
+        new_pdf_name = f"{uuid.uuid4()}.pdf"
+        pdf_path = os.path.join(PYQ_DIR, new_pdf_name)
+        with open(pdf_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        file_size_mb = f"{round(os.path.getsize(pdf_path) / (1024 * 1024), 2)} MB"
+
+        new_pyq = PyqFile(
+            title=title.strip(),
+            state_code=state_code.strip().upper(),
+            college_id=college_id.strip().lower(),
+            branch=branch.strip().upper(),
+            semester=semester.strip(),
+            exam_year=(exam_year or "").strip(),
+            subject_code=(subject_code or "").strip().upper(),
+            file_path=f"{BACKEND_URL}/static/uploads/pyqs/{new_pdf_name}",
+            file_size=file_size_mb,
+        )
+        db.add(new_pyq)
+        db.commit()
+        db.refresh(new_pyq)
+        return {"message": "PYQ Uploaded Successfully", "pyq": serialize_pyq(new_pyq)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        return {"error": f"Upload error: {str(e)}"}
+
+
+@app.put("/api/admin/pyqs/{pyq_id}")
+async def admin_update_pyq(
+    pyq_id: int,
+    request: Request,
+    title: Optional[str] = Form(None),
+    branch: Optional[str] = Form(None),
+    semester: Optional[str] = Form(None),
+    exam_year: Optional[str] = Form(None),
+    subject_code: Optional[str] = Form(None),
+    file: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db)
+):
+    verify_admin(request)
+    pyq = db.query(PyqFile).filter(PyqFile.id == pyq_id).first()
+    if not pyq:
+        return {"error": "PYQ not found"}
+
+    try:
+        if title and title.strip():
+            pyq.title = title.strip()
+        if branch and branch.strip():
+            pyq.branch = branch.strip().upper()
+        if semester and semester.strip():
+            pyq.semester = semester.strip()
+        if exam_year is not None:
+            pyq.exam_year = exam_year.strip()
+        if subject_code is not None:
+            pyq.subject_code = subject_code.strip().upper()
+
+        if file and file.filename:
+            pdf_ext = os.path.splitext(file.filename or "")[1].strip().lower()
+            if pdf_ext != ".pdf" and file.content_type != "application/pdf":
+                return {"error": "Only PDF files are allowed"}
+
+            os.makedirs(PYQ_DIR, exist_ok=True)
+            new_pdf_name = f"{uuid.uuid4()}.pdf"
+            pdf_path = os.path.join(PYQ_DIR, new_pdf_name)
+            with open(pdf_path, "wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
+
+            old_pdf = getattr(pyq, "file_path", None)
+            if old_pdf and "/static/uploads/pyqs/" in old_pdf:
+                safe_remove_file(os.path.join(PYQ_DIR, os.path.basename(old_pdf)))
+
+            pyq.file_path = f"{BACKEND_URL}/static/uploads/pyqs/{new_pdf_name}"
+            pyq.file_size = f"{round(os.path.getsize(pdf_path) / (1024 * 1024), 2)} MB"
+
+        db.commit()
+        db.refresh(pyq)
+        return {"message": "PYQ Updated Successfully", "pyq": serialize_pyq(pyq)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        return {"error": f"Update error: {str(e)}"}
+
+
+@app.delete("/api/admin/pyqs/{pyq_id}")
+def admin_delete_pyq(pyq_id: int, request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    pyq = db.query(PyqFile).filter(PyqFile.id == pyq_id).first()
+    if pyq:
+        if getattr(pyq, "file_path", None) and "/static/uploads/pyqs/" in pyq.file_path:
+            safe_remove_file(os.path.join(PYQ_DIR, os.path.basename(pyq.file_path)))
+        db.delete(pyq)
+        db.commit()
+        return {"message": "PYQ deleted successfully"}
+    return {"error": "PYQ not found"}
