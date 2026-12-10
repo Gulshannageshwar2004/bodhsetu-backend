@@ -29,7 +29,7 @@ BACKEND_URL = os.getenv("BACKEND_URL", "https://bodhsetu-backend.onrender.com").
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://www.bodhsetu.in").rstrip("/")
 
 YEARLY_PREMIUM_PRICE = 499
-DEFAULT_HD_NOTE_PRICE = 49
+DEFAULT_HD_NOTE_PRICE = 19
 
 ALLOWED_FRONTEND_ORIGINS = {
     "https://bodhsetu.in",
@@ -252,59 +252,91 @@ async def _save_thumbnail_permanent(
     return f"{BACKEND_URL}/static/uploads/{url_subpath}/{new_thumb_name}"
 
 
-def resolve_download_item(db: Session, item: dict) -> dict:
-    """Ensure every item in Recent Downloads has a clickable PDF URL (including older entries)."""
-    enriched = dict(item)
-    existing_url = (enriched.get("url") or enriched.get("file_url") or enriched.get("file_path") or "").strip()
-    if existing_url:
-        enriched["url"] = existing_url
-        return enriched
+def _local_file_exists(url_or_ref: Optional[str]) -> bool:
+    if not url_or_ref:
+        return False
+    ref = url_or_ref.strip()
+    if ref.startswith("private:"):
+        fname = os.path.basename(ref.replace("private:", "", 1))
+        return bool(fname) and os.path.exists(os.path.join(PRIVATE_PREMIUM_DIR, fname))
+    if "/static/uploads/books/pdfs/" in ref:
+        return os.path.exists(os.path.join(BOOKS_PDF_DIR, os.path.basename(ref)))
+    if "/static/uploads/branch_notes/" in ref:
+        return os.path.exists(os.path.join(BRANCH_NOTES_DIR, os.path.basename(ref)))
+    if "/static/uploads/notes/" in ref:
+        return os.path.exists(os.path.join(NOTES_DIR, os.path.basename(ref)))
+    return ref.startswith("http://") or ref.startswith("https://")
 
+
+def resolve_download_item(db: Session, item: dict) -> dict:
+    """Har Recent Download ka latest status (available / deleted / updated) aur fresh PDF link check karega."""
+    enriched = dict(item)
     raw_title = (enriched.get("title") or "").strip()
-    if not raw_title:
-        return enriched
+    note_id = enriched.get("note_id")
 
     clean_title = re.sub(r"\.pdf$", "", raw_title, flags=re.IGNORECASE).strip()
-    candidates = [raw_title.lower()]
+    candidates = [raw_title.lower()] if raw_title else []
     if clean_title and clean_title.lower() != raw_title.lower():
         candidates.append(clean_title.lower())
 
     try:
-        # 1. Check Books Library
-        book = db.query(models.BookFile).filter(
-            func.lower(models.BookFile.title).in_(candidates)
-        ).first()
-        if book and getattr(book, "file_path", None):
-            enriched["url"] = book.file_path
-            enriched["is_premium"] = False
-            return enriched
+        # 1. Branch Notes check (ID se ya Title se)
+        note = None
+        if note_id is not None:
+            note = db.query(models.Note).filter(models.Note.id == note_id).first()
+        if not note and candidates:
+            note = db.query(models.Note).filter(func.lower(models.Note.title).in_(candidates)).first()
 
-        # 2. Check Branch Notes (Free & Premium)
-        note = db.query(models.Note).filter(
-            func.lower(models.Note.title).in_(candidates)
-        ).first()
         if note:
             is_prem = bool(getattr(note, "is_premium", False))
+            pdf_ref = getattr(note, "pdf_link", "") or ""
             enriched["note_id"] = note.id
             enriched["is_premium"] = is_prem
-            if is_prem:
-                enriched["url"] = f"{BACKEND_URL}/api/branch-notes/download/{note.id}"
+            if _local_file_exists(pdf_ref):
+                enriched["url"] = (
+                    f"{BACKEND_URL}/api/branch-notes/download/{note.id}"
+                    if is_prem
+                    else (pdf_ref or f"{BACKEND_URL}/api/branch-notes/download/{note.id}")
+                )
+                enriched["status"] = "available"
             else:
-                enriched["url"] = getattr(note, "pdf_link", None) or f"{BACKEND_URL}/api/branch-notes/download/{note.id}"
+                enriched["url"] = ""
+                enriched["status"] = "updated"
             return enriched
 
-        # 3. Check Old Subject NoteFiles
-        old_note = db.query(models.NoteFile).filter(
-            func.lower(models.NoteFile.title).in_(candidates)
-        ).first()
-        if old_note and getattr(old_note, "file_path", None):
-            enriched["url"] = old_note.file_path
-            enriched["is_premium"] = False
-            return enriched
+        # 2. Books Library check
+        if candidates:
+            book = db.query(models.BookFile).filter(func.lower(models.BookFile.title).in_(candidates)).first()
+            if book:
+                book_ref = getattr(book, "file_path", "") or ""
+                enriched["is_premium"] = False
+                if _local_file_exists(book_ref):
+                    enriched["url"] = book_ref
+                    enriched["status"] = "available"
+                else:
+                    enriched["url"] = ""
+                    enriched["status"] = "updated"
+                return enriched
+
+            # 3. Old Subject NoteFiles check
+            old_note = db.query(models.NoteFile).filter(func.lower(models.NoteFile.title).in_(candidates)).first()
+            if old_note:
+                old_ref = getattr(old_note, "file_path", "") or ""
+                enriched["is_premium"] = False
+                if _local_file_exists(old_ref):
+                    enriched["url"] = old_ref
+                    enriched["status"] = "available"
+                else:
+                    enriched["url"] = ""
+                    enriched["status"] = "updated"
+                return enriched
+
+        # Database mein nahi mila = Admin ne delete kar diya hai
+        enriched["url"] = ""
+        enriched["status"] = "deleted"
+        return enriched
     except Exception:
-        pass
-
-    return enriched
+        return enriched
 
 
 # ==========================================
@@ -956,9 +988,9 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
 
 
 # ==========================================
-# 8. Freemium Branch Notes API (Secure Download, GET, Upload, DELETE)
+# 8. Freemium Branch Notes API (Secure Download, GET, Upload, UPDATE, DELETE)
 # ==========================================
-@app.get("/api/branch-notes/download/{note_id}")
+@app.api_route("/api/branch-notes/download/{note_id}", methods=["GET", "HEAD"])
 def download_branch_note(
     note_id: int,
     request: Request,
@@ -1167,3 +1199,22 @@ async def update_branch_note(
     except Exception as e:
         db.rollback()
         return {"error": f"Update error: {str(e)}"}
+
+
+@app.delete("/api/branch-notes/{note_id}")
+def delete_branch_note(note_id: int, request: Request, admin_email: str = None, db: Session = Depends(get_db)):
+    verify_admin(request)
+    note = db.query(models.Note).filter(models.Note.id == note_id).first()
+    if note:
+        pdf_ref = getattr(note, "pdf_link", "") or ""
+        if pdf_ref.startswith("private:"):
+            safe_remove_file(os.path.join(PRIVATE_PREMIUM_DIR, os.path.basename(pdf_ref.replace("private:", "", 1))))
+        elif pdf_ref:
+            safe_remove_file(os.path.join(BRANCH_NOTES_DIR, os.path.basename(pdf_ref)))
+        old_thumb = getattr(note, "thumbnail_path", None)
+        if old_thumb and "/static/uploads/" in old_thumb:
+            safe_remove_file(os.path.join(BRANCH_NOTES_THUMB_DIR, os.path.basename(old_thumb)))
+        db.delete(note)
+        db.commit()
+        return {"message": "Note deleted successfully!"}
+    return {"error": "Note not found"}
