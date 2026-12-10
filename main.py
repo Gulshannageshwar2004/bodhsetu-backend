@@ -333,6 +333,20 @@ def resolve_download_item(db: Session, item: dict) -> dict:
                     enriched["status"] = "updated"
                 return enriched
 
+            # 4. PYQ Papers check
+            pyq_item = db.query(PyqFile).filter(func.lower(PyqFile.title).in_(candidates)).first()
+            if pyq_item:
+                pyq_ref = getattr(pyq_item, "file_path", "") or ""
+                enriched["is_premium"] = False
+                if _local_file_exists(pyq_ref):
+                    enriched["url"] = pyq_ref
+                    enriched["status"] = "available"
+                else:
+                    enriched["url"] = ""
+                    enriched["status"] = "updated"
+                return enriched
+
+
         # Database mein nahi mila = Admin ne delete kar diya hai
         enriched["url"] = ""
         enriched["status"] = "deleted"
@@ -1407,3 +1421,126 @@ def admin_delete_pyq(pyq_id: int, request: Request, db: Session = Depends(get_db
         db.commit()
         return {"message": "PYQ deleted successfully"}
     return {"error": "PYQ not found"}
+
+    # ==========================================
+# 10. Dedicated Admin Panel APIs (Overview, All Notes, Users & Premium Control)
+# ==========================================
+class AdminTogglePremiumRequest(BaseModel):
+    email: str
+    make_premium: bool
+
+
+@app.get("/api/admin/overview")
+def get_admin_overview(request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    try:
+        users = db.query(models.User).all()
+        total_users = len(users)
+        premium_users = sum(1 for u in users if user_has_active_premium(db, u))
+        total_downloads = sum((getattr(u, "downloads_count", 0) or 0) for u in users)
+
+        single_note_unlocks = 0
+        for u in users:
+            items = getattr(u, "purchased_items", []) or []
+            single_note_unlocks += sum(
+                1 for item in items if isinstance(item, dict) and bool(item.get("unlocked"))
+            )
+
+        total_books = db.query(models.BookFile).count()
+        all_notes = db.query(models.Note).all()
+        free_notes = sum(1 for n in all_notes if not bool(getattr(n, "is_premium", False)))
+        premium_notes = sum(1 for n in all_notes if bool(getattr(n, "is_premium", False)))
+        total_pyqs = db.query(PyqFile).count()
+
+        return {
+            "total_users": total_users,
+            "premium_users": premium_users,
+            "total_downloads": total_downloads,
+            "single_note_unlocks": single_note_unlocks,
+            "total_books": total_books,
+            "total_notes": len(all_notes),
+            "free_notes": free_notes,
+            "premium_notes": premium_notes,
+            "total_pyqs": total_pyqs,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.get("/api/admin/branch-notes/all")
+def get_all_branch_notes_admin(request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    notes = db.query(models.Note).order_by(models.Note.id.desc()).all()
+    return [serialize_branch_note(n) for n in notes]
+
+
+@app.get("/api/admin/users")
+def get_all_users_admin(request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    users = db.query(models.User).order_by(models.User.id.desc()).all()
+    result = []
+    for u in users:
+        active_prem = user_has_active_premium(db, u)
+        expires_at = get_user_premium_expiry(db, u.id)
+        downloads = getattr(u, "downloads_count", 0) or 0
+        items = getattr(u, "purchased_items", []) or []
+        unlocked_titles = [
+            item.get("title")
+            for item in items
+            if isinstance(item, dict) and bool(item.get("unlocked")) and item.get("title")
+        ]
+        result.append({
+            "id": u.id,
+            "name": u.name,
+            "email": u.email,
+            "is_premium": active_prem,
+            "plan": (getattr(u, "subscription_plan", None) or "Free User") if active_prem else "Free User",
+            "validity": (
+                f"Till {expires_at.strftime('%d %b %Y')}" if (active_prem and expires_at) else ("1 Year Access" if active_prem else "-")
+            ),
+            "downloads": downloads,
+            "points": downloads * 10,
+            "unlocked_notes": unlocked_titles,
+        })
+    return result
+
+
+@app.post("/api/admin/users/toggle-premium")
+def admin_toggle_user_premium(
+    data: AdminTogglePremiumRequest,
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    verify_admin(request)
+    user = get_user_by_email(db, data.email)
+    if not user:
+        return {"error": "User not found"}
+
+    try:
+        if data.make_premium:
+            expires_at = datetime.utcnow() + timedelta(days=365)
+            db.execute(
+                text(
+                    "UPDATE users SET subscription_plan = 'Yearly Premium Plan', "
+                    "is_premium = TRUE, premium_expires_at = :exp WHERE id = :uid"
+                ),
+                {"uid": user.id, "exp": expires_at}
+            )
+            msg = f"Yearly Premium activated for {user.email}"
+        else:
+            db.execute(
+                text(
+                    "UPDATE users SET subscription_plan = 'Free User', "
+                    "is_premium = FALSE, premium_expires_at = NULL WHERE id = :uid"
+                ),
+                {"uid": user.id}
+            )
+            msg = f"Premium revoked for {user.email}"
+
+        db.commit()
+        return {"message": msg, "is_premium": data.make_premium}
+    except Exception as e:
+        db.rollback()
+        return {"error": str(e)}
