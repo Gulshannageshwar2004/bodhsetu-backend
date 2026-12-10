@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 from datetime import datetime, timedelta
 from urllib.parse import urlencode, urlparse
 from typing import Optional, Dict, List
+from fastapi.responses import RedirectResponse, FileResponse, Response
+import pdf_storage
 import shutil
 import os
 import re
@@ -750,7 +752,7 @@ async def record_download(data: DownloadRequest, db: Session = Depends(get_db)):
 
         db.commit()
         db.refresh(user)
-        
+
         log_analytics_event(
             db=db,
             event_type="download",
@@ -865,6 +867,46 @@ def get_notes_by_subject(subject: str, db: Session = Depends(get_db)):
 # ==========================================
 # 6. Admin Books Upload, Update & Delete (100% Free)
 # ==========================================
+@app.api_route("/api/books/file/{book_id}", methods=["GET", "HEAD"])
+def serve_book_pdf(
+    book_id: int,
+    request: Request,
+    download: int = 0,
+    db: Session = Depends(get_db)
+):
+    book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
+    if not book:
+        raise HTTPException(status_code=404, detail="Book not found")
+
+    file_key = f"book:{book.id}"
+    if request.method == "HEAD":
+        if pdf_storage.pdf_exists_in_db(db, file_key):
+            return Response(status_code=200, media_type="application/pdf")
+        if getattr(book, "file_path", "") and "/static/uploads/books/pdfs/" in book.file_path:
+            local_p = os.path.join(BOOKS_PDF_DIR, os.path.basename(book.file_path))
+            if os.path.exists(local_p):
+                return Response(status_code=200, media_type="application/pdf")
+        raise HTTPException(status_code=404, detail="Book PDF not found")
+
+    pdf_bytes = pdf_storage.get_pdf_from_db(db, file_key)
+    if pdf_bytes:
+        return pdf_storage.build_pdf_response(pdf_bytes, book.title, download=bool(download))
+
+    # Fallback for any older local file
+    if getattr(book, "file_path", "") and "/static/uploads/books/pdfs/" in book.file_path:
+        local_p = os.path.join(BOOKS_PDF_DIR, os.path.basename(book.file_path))
+        if os.path.exists(local_p):
+            disp = "attachment" if download else "inline"
+            clean_title = re.sub(r"[^a-zA-Z0-9_\- ]+", "", book.title or "book").strip() or "book"
+            return FileResponse(
+                path=local_p,
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'{disp}; filename="{clean_title}.pdf"'}
+            )
+
+    raise HTTPException(status_code=404, detail="Book PDF file not found on server. Please re-upload from Admin Panel.")
+
+
 @app.post("/api/admin/upload-book/")
 async def admin_upload_book(
     request: Request,
@@ -879,36 +921,33 @@ async def admin_upload_book(
 ):
     verify_admin(request)
     try:
+        pdf_bytes = await pdf_storage.validate_and_read_pdf(file)
+
         final_thumb_path = ""
         if thumbnail and thumbnail.filename:
             final_thumb_path = await _save_thumbnail_permanent(thumbnail, BOOKS_THUMB_DIR, "books/thumbnails")
         elif thumbnail_url and thumbnail_url.strip():
             final_thumb_path = thumbnail_url.strip()
 
-        if not is_valid_pdf_upload(file):
-            return {"error": "Book must be a valid PDF file"}
-
-        os.makedirs(BOOKS_PDF_DIR, exist_ok=True)
-        new_pdf_name = f"{uuid.uuid4()}.pdf"
-        pdf_path = os.path.join(BOOKS_PDF_DIR, new_pdf_name)
-        with open(pdf_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-
-        file_size_mb = f"{round(os.path.getsize(pdf_path) / (1024 * 1024), 2)} MB"
-
         new_book = models.BookFile(
             title=title.strip(),
             category=category,
             thumbnail_path=final_thumb_path,
-            file_path=f"{BACKEND_URL}/static/uploads/books/pdfs/{new_pdf_name}",
-            file_size=file_size_mb,
+            file_path="pending",
+            file_size=pdf_storage.format_size_mb(len(pdf_bytes)),
             price=0  # Books are always 100% Free
         )
         db.add(new_book)
+        db.flush()
+
+        pdf_storage.save_pdf_to_db(db, f"book:{new_book.id}", pdf_bytes)
+        new_book.file_path = f"{BACKEND_URL}/api/books/file/{new_book.id}"
+
         db.commit()
         db.refresh(new_book)
         return {"message": "Book Uploaded Successfully", "book": new_book}
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -954,26 +993,20 @@ async def update_book(
             book.thumbnail_path = thumbnail_url.strip()
 
         if file and file.filename:
-            if not is_valid_pdf_upload(file):
-                return {"error": "Book must be a valid PDF file"}
-
-            os.makedirs(BOOKS_PDF_DIR, exist_ok=True)
-            new_pdf_name = f"{uuid.uuid4()}.pdf"
-            pdf_path = os.path.join(BOOKS_PDF_DIR, new_pdf_name)
-            with open(pdf_path, "wb") as buffer:
-                shutil.copyfileobj(file.file, buffer)
-
+            pdf_bytes = await pdf_storage.validate_and_read_pdf(file)
             old_pdf = getattr(book, "file_path", None)
             if old_pdf and "/static/uploads/" in old_pdf:
                 safe_remove_file(os.path.join(BOOKS_PDF_DIR, os.path.basename(old_pdf)))
 
-            book.file_path = f"{BACKEND_URL}/static/uploads/books/pdfs/{new_pdf_name}"
-            book.file_size = f"{round(os.path.getsize(pdf_path) / (1024 * 1024), 2)} MB"
+            pdf_storage.save_pdf_to_db(db, f"book:{book.id}", pdf_bytes)
+            book.file_path = f"{BACKEND_URL}/api/books/file/{book.id}"
+            book.file_size = pdf_storage.format_size_mb(len(pdf_bytes))
 
         db.commit()
         db.refresh(book)
         return {"message": "Book Updated Successfully", "book": book}
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -985,6 +1018,7 @@ def delete_book(book_id: int, request: Request, admin_email: str = None, db: Ses
     verify_admin(request)
     book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
     if book:
+        pdf_storage.delete_pdf_from_db(db, f"book:{book.id}")
         if getattr(book, "file_path", None) and "/static/uploads/" in book.file_path:
             safe_remove_file(os.path.join(BOOKS_PDF_DIR, os.path.basename(book.file_path)))
         if getattr(book, "thumbnail_path", None) and "/static/uploads/" in book.thumbnail_path:
@@ -1143,6 +1177,15 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
                 flag_modified(user, "purchased_items")
 
         db.commit()
+        log_analytics_event(
+            db=db,
+            event_type="payment",
+            page_path="/payment",
+            item_title=data.item_title,
+            category=data.item_type,
+            amount=expected_rupees,
+            user_email=data.email,
+        )
         return {"message": "Payment Verified & Content Unlocked!"}
 
     except razorpay.errors.SignatureVerificationError:
@@ -1162,13 +1205,14 @@ def download_branch_note(
     note_id: int,
     request: Request,
     token: Optional[str] = None,
+    download: int = 0,
     db: Session = Depends(get_db)
 ):
     note = db.query(models.Note).filter(models.Note.id == note_id).first()
     if not note:
         raise HTTPException(status_code=404, detail="Note not found")
 
-    # If Premium note, verify signed token & paid access or Admin
+    # Strict 3-layer Premium Lock (NEVER auto-downloads without valid payment/admin token)
     if bool(getattr(note, "is_premium", False)):
         auth_header = request.headers.get("authorization", "")
         raw_token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else (token or "").strip()
@@ -1196,22 +1240,39 @@ def download_branch_note(
         if not has_access:
             raise HTTPException(status_code=403, detail="Please unlock this Premium Note to download")
 
+    file_key = f"note:{note.id}"
+    if request.method == "HEAD":
+        if pdf_storage.pdf_exists_in_db(db, file_key):
+            return Response(status_code=200, media_type="application/pdf")
+    else:
+        pdf_bytes = pdf_storage.get_pdf_from_db(db, file_key)
+        if pdf_bytes:
+            return pdf_storage.build_pdf_response(pdf_bytes, note.title, download=bool(download))
+
+    # Fallback to local disk for older files
     pdf_ref = getattr(note, "pdf_link", "") or ""
-    if pdf_ref.startswith("private:"):
+    if pdf_ref.startswith("private:") and not pdf_ref.startswith("private:db:"):
         safe_fname = os.path.basename(pdf_ref.replace("private:", "", 1))
         file_path = os.path.join(PRIVATE_PREMIUM_DIR, safe_fname)
-    else:
+    elif "/static/uploads/branch_notes/" in pdf_ref:
         safe_fname = os.path.basename(pdf_ref)
         file_path = os.path.join(BRANCH_NOTES_DIR, safe_fname)
+    else:
+        safe_fname = ""
+        file_path = ""
 
     if not safe_fname or not os.path.exists(file_path):
-        raise HTTPException(status_code=404, detail="PDF file not found on server")
+        raise HTTPException(status_code=404, detail="PDF file not found on server. Please re-upload from Admin Panel.")
 
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/pdf")
+
+    disp = "attachment" if download else "inline"
     clean_title = re.sub(r"[^a-zA-Z0-9_\- ]+", "", note.title or "note").strip() or "note"
     return FileResponse(
         path=file_path,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{clean_title}.pdf"'}
+        headers={"Content-Disposition": f'{disp}; filename="{clean_title}.pdf"'}
     )
 
 
@@ -1240,29 +1301,13 @@ async def upload_branch_note_pdf(
 ):
     verify_admin(request)
     try:
-        if not is_valid_pdf_upload(file):
-            return {"error": "Only valid PDF files are allowed"}
-
+        pdf_bytes = await pdf_storage.validate_and_read_pdf(file)
         is_premium = True if note_type.lower() == "premium" else False
-        new_filename = f"{uuid.uuid4()}.pdf"
-
-        if is_premium:
-            os.makedirs(PRIVATE_PREMIUM_DIR, exist_ok=True)
-            file_path = os.path.join(PRIVATE_PREMIUM_DIR, new_filename)
-            stored_pdf_link = f"private:{new_filename}"
-        else:
-            os.makedirs(BRANCH_NOTES_DIR, exist_ok=True)
-            file_path = os.path.join(BRANCH_NOTES_DIR, new_filename)
-            stored_pdf_link = f"{BACKEND_URL}/static/uploads/branch_notes/{new_filename}"
-
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
 
         thumb_url = None
         if thumbnail and thumbnail.filename:
             thumb_url = await _save_thumbnail_permanent(thumbnail, BRANCH_NOTES_THUMB_DIR, "branch_notes/thumbnails")
 
-        file_size_mb = f"{round(os.path.getsize(file_path) / (1024 * 1024), 2)} MB"
         final_price = (price if price > 0 else DEFAULT_HD_NOTE_PRICE) if is_premium else 0
 
         note_kwargs = {
@@ -1270,8 +1315,8 @@ async def upload_branch_note_pdf(
             "branch": branch.lower(),
             "is_premium": is_premium,
             "pages": pages,
-            "file_size": file_size_mb,
-            "pdf_link": stored_pdf_link,
+            "file_size": pdf_storage.format_size_mb(len(pdf_bytes)),
+            "pdf_link": "pending",
         }
         if hasattr(models.Note, "price"):
             note_kwargs["price"] = final_price
@@ -1280,10 +1325,20 @@ async def upload_branch_note_pdf(
 
         new_note = models.Note(**note_kwargs)
         db.add(new_note)
+        db.flush()
+
+        pdf_storage.save_pdf_to_db(db, f"note:{new_note.id}", pdf_bytes)
+        new_note.pdf_link = (
+            f"private:db:note:{new_note.id}"
+            if is_premium
+            else f"{BACKEND_URL}/api/branch-notes/download/{new_note.id}"
+        )
+
         db.commit()
         db.refresh(new_note)
         return serialize_branch_note(new_note)
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -1331,37 +1386,28 @@ async def update_branch_note(
                 note.thumbnail_path = thumbnail_url.strip()
 
         if file and file.filename:
-            if not is_valid_pdf_upload(file):
-                return {"error": "Only valid PDF files are allowed"}
-
+            pdf_bytes = await pdf_storage.validate_and_read_pdf(file)
             is_premium = bool(getattr(note, "is_premium", False))
-            new_filename = f"{uuid.uuid4()}.pdf"
-
-            if is_premium:
-                os.makedirs(PRIVATE_PREMIUM_DIR, exist_ok=True)
-                file_path = os.path.join(PRIVATE_PREMIUM_DIR, new_filename)
-                stored_pdf_link = f"private:{new_filename}"
-            else:
-                os.makedirs(BRANCH_NOTES_DIR, exist_ok=True)
-                file_path = os.path.join(BRANCH_NOTES_DIR, new_filename)
-                stored_pdf_link = f"{BACKEND_URL}/static/uploads/branch_notes/{new_filename}"
-
-            with open(file_path, "wb") as buffer:
-                shutil.copyfileobj(file.file, buffer)
 
             old_pdf = getattr(note, "pdf_link", "") or ""
-            if old_pdf.startswith("private:"):
+            if old_pdf.startswith("private:") and not old_pdf.startswith("private:db:"):
                 safe_remove_file(os.path.join(PRIVATE_PREMIUM_DIR, os.path.basename(old_pdf.replace("private:", "", 1))))
             elif old_pdf and "/static/uploads/" in old_pdf:
                 safe_remove_file(os.path.join(BRANCH_NOTES_DIR, os.path.basename(old_pdf)))
 
-            note.pdf_link = stored_pdf_link
-            note.file_size = f"{round(os.path.getsize(file_path) / (1024 * 1024), 2)} MB"
+            pdf_storage.save_pdf_to_db(db, f"note:{note.id}", pdf_bytes)
+            note.pdf_link = (
+                f"private:db:note:{note.id}"
+                if is_premium
+                else f"{BACKEND_URL}/api/branch-notes/download/{note.id}"
+            )
+            note.file_size = pdf_storage.format_size_mb(len(pdf_bytes))
 
         db.commit()
         db.refresh(note)
         return {"message": "Note Updated Successfully", "note": serialize_branch_note(note)}
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -1373,10 +1419,11 @@ def delete_branch_note(note_id: int, request: Request, admin_email: str = None, 
     verify_admin(request)
     note = db.query(models.Note).filter(models.Note.id == note_id).first()
     if note:
+        pdf_storage.delete_pdf_from_db(db, f"note:{note.id}")
         pdf_ref = getattr(note, "pdf_link", "") or ""
-        if pdf_ref.startswith("private:"):
+        if pdf_ref.startswith("private:") and not pdf_ref.startswith("private:db:"):
             safe_remove_file(os.path.join(PRIVATE_PREMIUM_DIR, os.path.basename(pdf_ref.replace("private:", "", 1))))
-        elif pdf_ref:
+        elif pdf_ref and "/static/uploads/" in pdf_ref:
             safe_remove_file(os.path.join(BRANCH_NOTES_DIR, os.path.basename(pdf_ref)))
         old_thumb = getattr(note, "thumbnail_path", None)
         if old_thumb and "/static/uploads/" in old_thumb:
@@ -1390,6 +1437,45 @@ def delete_branch_note(note_id: int, request: Request, admin_email: str = None, 
 # ==========================================
 # 9. Free PYQ Papers API (Admin Upload, Edit, Delete — 100% Secured)
 # ==========================================
+@app.api_route("/api/pyqs/file/{pyq_id}", methods=["GET", "HEAD"])
+def serve_pyq_pdf(
+    pyq_id: int,
+    request: Request,
+    download: int = 0,
+    db: Session = Depends(get_db)
+):
+    pyq = db.query(PyqFile).filter(PyqFile.id == pyq_id).first()
+    if not pyq:
+        raise HTTPException(status_code=404, detail="PYQ not found")
+
+    file_key = f"pyq:{pyq.id}"
+    if request.method == "HEAD":
+        if pdf_storage.pdf_exists_in_db(db, file_key):
+            return Response(status_code=200, media_type="application/pdf")
+        if getattr(pyq, "file_path", "") and "/static/uploads/pyqs/" in pyq.file_path:
+            local_p = os.path.join(PYQ_DIR, os.path.basename(pyq.file_path))
+            if os.path.exists(local_p):
+                return Response(status_code=200, media_type="application/pdf")
+        raise HTTPException(status_code=404, detail="PYQ PDF not found")
+
+    pdf_bytes = pdf_storage.get_pdf_from_db(db, file_key)
+    if pdf_bytes:
+        return pdf_storage.build_pdf_response(pdf_bytes, pyq.title, download=bool(download))
+
+    if getattr(pyq, "file_path", "") and "/static/uploads/pyqs/" in pyq.file_path:
+        local_p = os.path.join(PYQ_DIR, os.path.basename(pyq.file_path))
+        if os.path.exists(local_p):
+            disp = "attachment" if download else "inline"
+            clean_title = re.sub(r"[^a-zA-Z0-9_\- ]+", "", pyq.title or "pyq").strip() or "pyq"
+            return FileResponse(
+                path=local_p,
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'{disp}; filename="{clean_title}.pdf"'}
+            )
+
+    raise HTTPException(status_code=404, detail="PYQ PDF file not found on server. Please re-upload from Admin Panel.")
+
+
 @app.get("/api/pyqs/")
 def get_pyqs(
     state_code: Optional[str] = None,
@@ -1427,16 +1513,7 @@ async def admin_upload_pyq(
 ):
     verify_admin(request)
     try:
-        if not is_valid_pdf_upload(file):
-            return {"error": "Only valid PDF files are allowed"}
-
-        os.makedirs(PYQ_DIR, exist_ok=True)
-        new_pdf_name = f"{uuid.uuid4()}.pdf"
-        pdf_path = os.path.join(PYQ_DIR, new_pdf_name)
-        with open(pdf_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-
-        file_size_mb = f"{round(os.path.getsize(pdf_path) / (1024 * 1024), 2)} MB"
+        pdf_bytes = await pdf_storage.validate_and_read_pdf(file)
 
         new_pyq = PyqFile(
             title=title.strip(),
@@ -1446,14 +1523,20 @@ async def admin_upload_pyq(
             semester=semester.strip(),
             exam_year=(exam_year or "").strip(),
             subject_code=(subject_code or "").strip().upper(),
-            file_path=f"{BACKEND_URL}/static/uploads/pyqs/{new_pdf_name}",
-            file_size=file_size_mb,
+            file_path="pending",
+            file_size=pdf_storage.format_size_mb(len(pdf_bytes)),
         )
         db.add(new_pyq)
+        db.flush()
+
+        pdf_storage.save_pdf_to_db(db, f"pyq:{new_pyq.id}", pdf_bytes)
+        new_pyq.file_path = f"{BACKEND_URL}/api/pyqs/file/{new_pyq.id}"
+
         db.commit()
         db.refresh(new_pyq)
         return {"message": "PYQ Uploaded Successfully", "pyq": serialize_pyq(new_pyq)}
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -1490,26 +1573,20 @@ async def admin_update_pyq(
             pyq.subject_code = subject_code.strip().upper()
 
         if file and file.filename:
-            if not is_valid_pdf_upload(file):
-                return {"error": "Only valid PDF files are allowed"}
-
-            os.makedirs(PYQ_DIR, exist_ok=True)
-            new_pdf_name = f"{uuid.uuid4()}.pdf"
-            pdf_path = os.path.join(PYQ_DIR, new_pdf_name)
-            with open(pdf_path, "wb") as buffer:
-                shutil.copyfileobj(file.file, buffer)
-
+            pdf_bytes = await pdf_storage.validate_and_read_pdf(file)
             old_pdf = getattr(pyq, "file_path", None)
             if old_pdf and "/static/uploads/pyqs/" in old_pdf:
                 safe_remove_file(os.path.join(PYQ_DIR, os.path.basename(old_pdf)))
 
-            pyq.file_path = f"{BACKEND_URL}/static/uploads/pyqs/{new_pdf_name}"
-            pyq.file_size = f"{round(os.path.getsize(pdf_path) / (1024 * 1024), 2)} MB"
+            pdf_storage.save_pdf_to_db(db, f"pyq:{pyq.id}", pdf_bytes)
+            pyq.file_path = f"{BACKEND_URL}/api/pyqs/file/{pyq.id}"
+            pyq.file_size = pdf_storage.format_size_mb(len(pdf_bytes))
 
         db.commit()
         db.refresh(pyq)
         return {"message": "PYQ Updated Successfully", "pyq": serialize_pyq(pyq)}
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -1521,6 +1598,7 @@ def admin_delete_pyq(pyq_id: int, request: Request, db: Session = Depends(get_db
     verify_admin(request)
     pyq = db.query(PyqFile).filter(PyqFile.id == pyq_id).first()
     if pyq:
+        pdf_storage.delete_pdf_from_db(db, f"pyq:{pyq.id}")
         if getattr(pyq, "file_path", None) and "/static/uploads/pyqs/" in pyq.file_path:
             safe_remove_file(os.path.join(PYQ_DIR, os.path.basename(pyq.file_path)))
         db.delete(pyq)
