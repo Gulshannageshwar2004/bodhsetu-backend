@@ -3,14 +3,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse, FileResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import text, func
+from sqlalchemy import text, func, Column, Integer, String
 from sqlalchemy.orm.attributes import flag_modified
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
 from urllib.parse import urlencode, urlparse
-from typing import Optional
+from typing import Optional, Dict, List
 import shutil
 import os
 import re
@@ -38,11 +38,27 @@ ALLOWED_FRONTEND_ORIGINS = {
     FRONTEND_URL,
 }
 
+# ==========================================
+# 0. Database Models & Safe Column Sync
+# ==========================================
+class PyqFile(models.Base):
+    __tablename__ = "pyq_files"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, nullable=False)
+    state_code = Column(String, index=True, nullable=False)
+    college_id = Column(String, index=True, nullable=False)
+    branch = Column(String, index=True, nullable=False)
+    semester = Column(String, index=True, nullable=False)
+    exam_year = Column(String, default="")
+    subject_code = Column(String, default="")
+    file_path = Column(String, nullable=False)
+    file_size = Column(String, default="PDF")
+
+
 models.Base.metadata.create_all(bind=engine)
 
-# ==========================================
-# 0. Safe DB Column Sync (Prevents UndefinedColumn)
-# ==========================================
 try:
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_image VARCHAR;"))
@@ -57,11 +73,15 @@ try:
 except Exception as e:
     print("DB Column Sync Warning:", e)
 
-# Ensure thumbnail columns can safely store permanent Base64 images on PostgreSQL
-for tbl in [models.BookFile.__tablename__, models.Note.__tablename__]:
+# Ensure thumbnail & profile image columns can store permanent Base64 images on PostgreSQL
+for tbl, col in [
+    (models.BookFile.__tablename__, "thumbnail_path"),
+    (models.Note.__tablename__, "thumbnail_path"),
+    (models.User.__tablename__, "profile_image"),
+]:
     try:
         with engine.begin() as conn:
-            conn.execute(text(f"ALTER TABLE {tbl} ALTER COLUMN thumbnail_path TYPE TEXT;"))
+            conn.execute(text(f"ALTER TABLE {tbl} ALTER COLUMN {col} TYPE TEXT;"))
     except Exception:
         pass
 
@@ -84,7 +104,7 @@ app.add_middleware(
 )
 
 # ==========================================
-# 2. Image & File Upload Directory Setup
+# 2. Directory Setup, Security & File Helpers
 # ==========================================
 UPLOAD_DIR = "static/uploads/profiles"
 NOTES_DIR = "static/uploads/notes"
@@ -93,6 +113,7 @@ BOOKS_PDF_DIR = "static/uploads/books/pdfs"
 BOOKS_THUMB_DIR = "static/uploads/books/thumbnails"
 BRANCH_NOTES_THUMB_DIR = "static/uploads/branch_notes/thumbnails"
 PRIVATE_PREMIUM_DIR = "private_uploads/premium_notes"
+PYQ_DIR = "static/uploads/pyqs"
 
 for folder in [
     UPLOAD_DIR,
@@ -102,12 +123,47 @@ for folder in [
     BOOKS_THUMB_DIR,
     BRANCH_NOTES_THUMB_DIR,
     PRIVATE_PREMIUM_DIR,
+    PYQ_DIR,
 ]:
     os.makedirs(folder, exist_ok=True)
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 AUTH_SECRET = os.getenv("AUTH_SECRET") or os.getenv("SESSION_SECRET", "bodhsetu-super-secret-session-key")
+
+# Brute-force rate limiter for /api/admin/login
+ADMIN_LOGIN_ATTEMPTS: Dict[str, List[float]] = {}
+MAX_ADMIN_LOGIN_ATTEMPTS = 5
+ADMIN_LOGIN_WINDOW_SECONDS = 900  # 15 minutes
+
+
+def get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def check_admin_rate_limit(ip: str):
+    now = time.time()
+    recent = [ts for ts in ADMIN_LOGIN_ATTEMPTS.get(ip, []) if now - ts < ADMIN_LOGIN_WINDOW_SECONDS]
+    ADMIN_LOGIN_ATTEMPTS[ip] = recent
+    if len(recent) >= MAX_ADMIN_LOGIN_ATTEMPTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Bahut zyada galat attempts. 15 minute baad dobara try karein."
+        )
+
+
+def record_failed_admin_login(ip: str):
+    now = time.time()
+    recent = [ts for ts in ADMIN_LOGIN_ATTEMPTS.get(ip, []) if now - ts < ADMIN_LOGIN_WINDOW_SECONDS]
+    recent.append(now)
+    ADMIN_LOGIN_ATTEMPTS[ip] = recent
+
+
+def clear_admin_login_attempts(ip: str):
+    ADMIN_LOGIN_ATTEMPTS.pop(ip, None)
 
 
 def get_safe_frontend_origin(request: Request) -> str:
@@ -121,9 +177,11 @@ def get_safe_frontend_origin(request: Request) -> str:
     return FRONTEND_URL
 
 
+# --- Student Auth Tokens ---
 def create_auth_token(email: str) -> str:
     payload = {
         "email": email.strip().lower(),
+        "role": "user",
         "exp": int(time.time()) + (60 * 60 * 24 * 30),  # 30 days valid
     }
     payload_b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
@@ -155,11 +213,44 @@ def get_verified_email(request: Request, query_token: Optional[str] = None) -> O
     return verify_auth_token(token)
 
 
+# --- Dedicated Admin Auth Tokens (Completely separate from Student login) ---
+def create_admin_token(email: str) -> str:
+    payload = {
+        "email": email.strip().lower(),
+        "role": "admin",
+        "exp": int(time.time()) + (60 * 60 * 24 * 7),  # 7 days valid
+    }
+    payload_b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    signature = hmac.new(AUTH_SECRET.encode(), payload_b64.encode(), hashlib.sha256).hexdigest()
+    return f"{payload_b64}.{signature}"
+
+
+def verify_admin_token(token: Optional[str]) -> Optional[str]:
+    if not token or "." not in token:
+        return None
+    try:
+        payload_b64, signature = token.split(".", 1)
+        expected_sig = hmac.new(AUTH_SECRET.encode(), payload_b64.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_sig, signature):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode()).decode())
+        if payload.get("exp", 0) < int(time.time()):
+            return None
+        if payload.get("role") != "admin":
+            return None
+        email = (payload.get("email") or "").strip().lower()
+        return email if email == ADMIN_EMAIL else None
+    except Exception:
+        return None
+
+
 def verify_admin(request: Request) -> str:
-    verified_email = get_verified_email(request)
-    if not verified_email or verified_email != ADMIN_EMAIL:
-        raise HTTPException(status_code=403, detail="Unauthorized: Verified Admin token required")
-    return verified_email
+    auth_header = request.headers.get("authorization", "")
+    token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else None
+    verified_admin_email = verify_admin_token(token)
+    if not verified_admin_email:
+        raise HTTPException(status_code=403, detail="Unauthorized: Dedicated Admin login required")
+    return verified_admin_email
 
 
 def get_user_by_email(db: Session, email: Optional[str]):
@@ -211,6 +302,22 @@ def serialize_branch_note(note: models.Note) -> dict:
     }
 
 
+def serialize_pyq(p: PyqFile) -> dict:
+    return {
+        "id": p.id,
+        "title": p.title,
+        "state_code": p.state_code,
+        "college_id": p.college_id,
+        "branch": p.branch,
+        "semester": p.semester,
+        "exam_year": p.exam_year or "",
+        "subject_code": p.subject_code or "",
+        "file_path": p.file_path,
+        "file_size": p.file_size or "PDF",
+        "price": 0,  # PYQs are always 100% Free
+    }
+
+
 def safe_remove_file(path: Optional[str]):
     if not path:
         return
@@ -219,6 +326,21 @@ def safe_remove_file(path: Optional[str]):
             os.remove(path)
     except Exception:
         pass
+
+
+def is_valid_pdf_upload(file: UploadFile) -> bool:
+    if not file or not file.filename:
+        return False
+    ext = os.path.splitext(file.filename)[1].strip().lower()
+    if ext != ".pdf" and file.content_type != "application/pdf":
+        return False
+    try:
+        pos = file.file.tell()
+        header = file.file.read(1024)
+        file.file.seek(pos)
+        return b"%PDF-" in header
+    except Exception:
+        return ext == ".pdf"
 
 
 async def _save_thumbnail_permanent(
@@ -265,9 +387,9 @@ def _local_file_exists(url_or_ref: Optional[str]) -> bool:
         return os.path.exists(os.path.join(BRANCH_NOTES_DIR, os.path.basename(ref)))
     if "/static/uploads/notes/" in ref:
         return os.path.exists(os.path.join(NOTES_DIR, os.path.basename(ref)))
-    return ref.startswith("http://") or ref.startswith("https://")
     if "/static/uploads/pyqs/" in ref:
         return os.path.exists(os.path.join(PYQ_DIR, os.path.basename(ref)))
+    return ref.startswith("http://") or ref.startswith("https://")
 
 
 def resolve_download_item(db: Session, item: dict) -> dict:
@@ -346,7 +468,6 @@ def resolve_download_item(db: Session, item: dict) -> dict:
                     enriched["status"] = "updated"
                 return enriched
 
-
         # Database mein nahi mila = Admin ne delete kar diya hai
         enriched["url"] = ""
         enriched["status"] = "deleted"
@@ -388,7 +509,6 @@ def read_root():
 
 @app.get("/api/auth/google/login")
 async def google_login(request: Request):
-    # Remember exact domain (bodhsetu.in or www.bodhsetu.in) so token saves on the SAME domain
     request.session["post_login_origin"] = get_safe_frontend_origin(request)
     redirect_uri = f"{BACKEND_URL}/api/auth/google/callback"
     return await oauth.google.authorize_redirect(request, redirect_uri, prompt="select_account")
@@ -401,21 +521,34 @@ async def google_callback(request: Request, db: Session = Depends(get_db)):
         user_info = token.get('userinfo') or {}
         raw_email = user_info.get("email")
         email = raw_email.strip().lower() if raw_email else None
-        name = user_info.get("name") or (email.split("@")[0] if email else "User")
+        name = (user_info.get("name") or (email.split("@")[0] if email else "User")).strip()
 
+        display_name = name
         if email:
             existing_user = get_user_by_email(db, email)
             if not existing_user:
                 new_user = models.User(email=email, name=name)
                 db.add(new_user)
                 db.commit()
+            else:
+                if not existing_user.name or existing_user.name.strip().lower() == "guest user":
+                    existing_user.name = name
+                    db.commit()
+                    display_name = name
+                else:
+                    display_name = existing_user.name
 
         auth_token = create_auth_token(email) if email else ""
         target_origin = request.session.pop("post_login_origin", FRONTEND_URL)
         if target_origin not in ALLOWED_FRONTEND_ORIGINS:
             target_origin = FRONTEND_URL
 
-        qs = urlencode({"login": "success", "email": email or "", "token": auth_token})
+        qs = urlencode({
+            "login": "success",
+            "email": email or "",
+            "name": display_name,
+            "token": auth_token,
+        })
         return RedirectResponse(url=f"{target_origin}/?{qs}")
     except Exception as e:
         return {"error": str(e)}
@@ -436,21 +569,34 @@ async def facebook_callback(request: Request, db: Session = Depends(get_db)):
         user_info = resp.json()
         raw_email = user_info.get("email")
         email = raw_email.strip().lower() if raw_email else None
-        name = user_info.get("name") or (email.split("@")[0] if email else "User")
+        name = (user_info.get("name") or (email.split("@")[0] if email else "User")).strip()
 
+        display_name = name
         if email:
             existing_user = get_user_by_email(db, email)
             if not existing_user:
                 new_user = models.User(email=email, name=name)
                 db.add(new_user)
                 db.commit()
+            else:
+                if not existing_user.name or existing_user.name.strip().lower() == "guest user":
+                    existing_user.name = name
+                    db.commit()
+                    display_name = name
+                else:
+                    display_name = existing_user.name
 
         auth_token = create_auth_token(email) if email else ""
         target_origin = request.session.pop("post_login_origin", FRONTEND_URL)
         if target_origin not in ALLOWED_FRONTEND_ORIGINS:
             target_origin = FRONTEND_URL
 
-        qs = urlencode({"login": "success", "email": email or "", "token": auth_token})
+        qs = urlencode({
+            "login": "success",
+            "email": email or "",
+            "name": display_name,
+            "token": auth_token,
+        })
         return RedirectResponse(url=f"{target_origin}/?{qs}")
     except Exception as e:
         return {"error": str(e)}
@@ -474,14 +620,7 @@ async def upload_profile_image(
     email: Optional[str] = Form(None),
     db: Session = Depends(get_db)
 ):
-    ext = os.path.splitext(file.filename or "")[1].strip().lower()
-    if ext not in [".jpg", ".jpeg", ".png", ".webp", ".gif"]:
-        ext = ".jpg"
-    new_filename = f"{uuid.uuid4()}{ext}"
-    file_path = os.path.join(UPLOAD_DIR, new_filename)
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-    image_url = f"{BACKEND_URL}/static/uploads/profiles/{new_filename}"
+    image_url = await _save_thumbnail_permanent(file, UPLOAD_DIR, "profiles")
 
     if email:
         user = get_user_by_email(db, email)
@@ -619,7 +758,6 @@ async def record_download(data: DownloadRequest, db: Session = Depends(get_db)):
 
 @app.post("/api/user/upgrade-premium/")
 def upgrade_user_premium(request: Request, email: str = None, db: Session = Depends(get_db)):
-    # Secured: Only verified Admin can manually upgrade a user (regular users upgrade via Razorpay verify)
     verify_admin(request)
     if not email:
         return {"error": "Email required"}
@@ -646,9 +784,12 @@ def upgrade_user_premium(request: Request, email: str = None, db: Session = Depe
 async def update_user_name(email: str = None, new_name: str = None, db: Session = Depends(get_db)):
     if not email or not new_name:
         return {"error": "Email and new name required"}
+    clean_name = new_name.strip()[:80]
+    if not clean_name:
+        return {"error": "Valid name required"}
     user = get_user_by_email(db, email)
     if user:
-        user.name = new_name.strip()
+        user.name = clean_name
         db.commit()
         return {"message": "Name updated successfully"}
     return {"error": "User not found"}
@@ -669,9 +810,8 @@ async def admin_upload_note(
     db: Session = Depends(get_db)
 ):
     verify_admin(request)
-    file_ext = os.path.splitext(file.filename or "")[1].strip().lower()
-    if file_ext != ".pdf" and file.content_type != "application/pdf":
-        return {"error": "Only PDF files are allowed"}
+    if not is_valid_pdf_upload(file):
+        return {"error": "Only valid PDF files are allowed"}
 
     new_filename = f"{uuid.uuid4()}.pdf"
     file_path = os.path.join(NOTES_DIR, new_filename)
@@ -682,7 +822,7 @@ async def admin_upload_note(
     file_size_mb = f"{round(os.path.getsize(file_path) / (1024 * 1024), 2)} MB"
 
     new_note = models.NoteFile(
-        title=title,
+        title=title.strip(),
         subject=subject,
         category=category,
         file_path=f"{BACKEND_URL}/static/uploads/notes/{new_filename}",
@@ -700,6 +840,8 @@ def delete_old_note(note_id: int, request: Request, admin_email: str = None, db:
     verify_admin(request)
     note = db.query(models.NoteFile).filter(models.NoteFile.id == note_id).first()
     if note:
+        if getattr(note, "file_path", None) and "/static/uploads/" in note.file_path:
+            safe_remove_file(os.path.join(NOTES_DIR, os.path.basename(note.file_path)))
         db.delete(note)
         db.commit()
         return {"message": "Deleted successfully"}
@@ -708,8 +850,7 @@ def delete_old_note(note_id: int, request: Request, admin_email: str = None, db:
 
 @app.get("/api/notes/{subject}")
 def get_notes_by_subject(subject: str, db: Session = Depends(get_db)):
-    notes = db.query(models.NoteFile).filter(models.NoteFile.subject == subject).all()
-    return notes
+    return db.query(models.NoteFile).filter(models.NoteFile.subject == subject).all()
 
 
 # ==========================================
@@ -735,9 +876,8 @@ async def admin_upload_book(
         elif thumbnail_url and thumbnail_url.strip():
             final_thumb_path = thumbnail_url.strip()
 
-        pdf_ext = os.path.splitext(file.filename or "")[1].strip().lower()
-        if pdf_ext != ".pdf" and file.content_type != "application/pdf":
-            return {"error": "Book must be a PDF file"}
+        if not is_valid_pdf_upload(file):
+            return {"error": "Book must be a valid PDF file"}
 
         os.makedirs(BOOKS_PDF_DIR, exist_ok=True)
         new_pdf_name = f"{uuid.uuid4()}.pdf"
@@ -796,7 +936,6 @@ async def update_book(
         if category and category.strip():
             book.category = category.strip()
 
-        # Thumbnail update (file upload ya direct image URL)
         if thumbnail and thumbnail.filename:
             old_thumb = getattr(book, "thumbnail_path", None)
             if old_thumb and "/static/uploads/" in old_thumb:
@@ -805,11 +944,9 @@ async def update_book(
         elif thumbnail_url and thumbnail_url.strip():
             book.thumbnail_path = thumbnail_url.strip()
 
-        # Optional: agar PDF bhi badalna ho
         if file and file.filename:
-            pdf_ext = os.path.splitext(file.filename or "")[1].strip().lower()
-            if pdf_ext != ".pdf" and file.content_type != "application/pdf":
-                return {"error": "Book must be a PDF file"}
+            if not is_valid_pdf_upload(file):
+                return {"error": "Book must be a valid PDF file"}
 
             os.makedirs(BOOKS_PDF_DIR, exist_ok=True)
             new_pdf_name = f"{uuid.uuid4()}.pdf"
@@ -877,7 +1014,6 @@ def resolve_expected_price(db: Session, item_type: str, item_title: Optional[str
         if note and (getattr(note, "price", 0) or 0) > 0:
             return int(note.price)
 
-    # Backwards-compatible safeguard if old frontend didn't pass item_type
     if fallback_amount >= YEARLY_PREMIUM_PRICE:
         return YEARLY_PREMIUM_PRICE
     return DEFAULT_HD_NOTE_PRICE
@@ -940,12 +1076,18 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
             'razorpay_signature': data.razorpay_signature
         })
 
-        # 2. Server-side amount verification (blocks ₹1 tampering)
+        # 2. Server-side amount & owner verification (blocks ₹1 tampering & cross-user replay)
         rzp_order = client.order.fetch(data.razorpay_order_id)
         paid_paise = int(rzp_order.get("amount", 0))
         expected_rupees = resolve_expected_price(db, data.item_type, data.item_title)
         if paid_paise < expected_rupees * 100:
             return {"error": f"Payment amount mismatch! Expected ₹{expected_rupees}."}
+
+        order_notes = rzp_order.get("notes") or {}
+        if isinstance(order_notes, dict):
+            order_email = (order_notes.get("email") or "").strip().lower()
+            if order_email and order_email != data.email.strip().lower():
+                return {"error": "Order email mismatch detected."}
 
         # 3. Unlock in PostgreSQL DB
         user = get_user_by_email(db, data.email)
@@ -1019,11 +1161,15 @@ def download_branch_note(
 
     # If Premium note, verify signed token & paid access or Admin
     if bool(getattr(note, "is_premium", False)):
-        verified_email = get_verified_email(request, query_token=token)
+        auth_header = request.headers.get("authorization", "")
+        raw_token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else (token or "").strip()
+
+        verified_admin = verify_admin_token(raw_token)
+        verified_email = verified_admin or verify_auth_token(raw_token)
         if not verified_email:
             raise HTTPException(status_code=401, detail="Login required to download premium notes")
 
-        has_access = verified_email == ADMIN_EMAIL
+        has_access = bool(verified_admin) or (verified_email == ADMIN_EMAIL)
         if not has_access:
             user = get_user_by_email(db, verified_email)
             if user_has_active_premium(db, user):
@@ -1041,7 +1187,6 @@ def download_branch_note(
         if not has_access:
             raise HTTPException(status_code=403, detail="Please unlock this Premium Note to download")
 
-    # Resolve file path safely (supports both new private files & older static files)
     pdf_ref = getattr(note, "pdf_link", "") or ""
     if pdf_ref.startswith("private:"):
         safe_fname = os.path.basename(pdf_ref.replace("private:", "", 1))
@@ -1086,18 +1231,18 @@ async def upload_branch_note_pdf(
 ):
     verify_admin(request)
     try:
-        file_ext = os.path.splitext(file.filename or "")[1].strip().lower()
-        if file_ext != ".pdf" and file.content_type != "application/pdf":
-            return {"error": "Only PDF files are allowed"}
+        if not is_valid_pdf_upload(file):
+            return {"error": "Only valid PDF files are allowed"}
 
         is_premium = True if note_type.lower() == "premium" else False
         new_filename = f"{uuid.uuid4()}.pdf"
 
-        # Premium PDFs go into PRIVATE folder; Free PDFs stay in static/
         if is_premium:
+            os.makedirs(PRIVATE_PREMIUM_DIR, exist_ok=True)
             file_path = os.path.join(PRIVATE_PREMIUM_DIR, new_filename)
             stored_pdf_link = f"private:{new_filename}"
         else:
+            os.makedirs(BRANCH_NOTES_DIR, exist_ok=True)
             file_path = os.path.join(BRANCH_NOTES_DIR, new_filename)
             stored_pdf_link = f"{BACKEND_URL}/static/uploads/branch_notes/{new_filename}"
 
@@ -1164,7 +1309,6 @@ async def update_branch_note(
         if price is not None and str(price).strip().isdigit() and hasattr(models.Note, "price"):
             note.price = int(str(price).strip()) if bool(getattr(note, "is_premium", False)) else 0
 
-        # Thumbnail update (2 MB tak database mein permanently save hoga)
         if thumbnail and thumbnail.filename:
             old_thumb = getattr(note, "thumbnail_path", None)
             if old_thumb and "/static/uploads/" in old_thumb:
@@ -1177,11 +1321,9 @@ async def update_branch_note(
             if hasattr(models.Note, "thumbnail_path"):
                 note.thumbnail_path = thumbnail_url.strip()
 
-        # Optional: agar PDF bhi replace karna ho (Premium private folder mein hi rahega)
         if file and file.filename:
-            file_ext = os.path.splitext(file.filename or "")[1].strip().lower()
-            if file_ext != ".pdf" and file.content_type != "application/pdf":
-                return {"error": "Only PDF files are allowed"}
+            if not is_valid_pdf_upload(file):
+                return {"error": "Only valid PDF files are allowed"}
 
             is_premium = bool(getattr(note, "is_premium", False))
             new_filename = f"{uuid.uuid4()}.pdf"
@@ -1235,53 +1377,10 @@ def delete_branch_note(note_id: int, request: Request, admin_email: str = None, 
         return {"message": "Note deleted successfully!"}
     return {"error": "Note not found"}
 
-    # ==========================================
+
+# ==========================================
 # 9. Free PYQ Papers API (Admin Upload, Edit, Delete — 100% Secured)
 # ==========================================
-from sqlalchemy import Column, Integer, String
-
-PYQ_DIR = "static/uploads/pyqs"
-os.makedirs(PYQ_DIR, exist_ok=True)
-
-
-class PyqFile(models.Base):
-    __tablename__ = "pyq_files"
-    __table_args__ = {"extend_existing": True}
-
-    id = Column(Integer, primary_key=True, index=True)
-    title = Column(String, nullable=False)
-    state_code = Column(String, index=True, nullable=False)
-    college_id = Column(String, index=True, nullable=False)
-    branch = Column(String, index=True, nullable=False)
-    semester = Column(String, index=True, nullable=False)
-    exam_year = Column(String, default="")
-    subject_code = Column(String, default="")
-    file_path = Column(String, nullable=False)
-    file_size = Column(String, default="PDF")
-
-
-try:
-    PyqFile.__table__.create(bind=engine, checkfirst=True)
-except Exception as e:
-    print("PYQ Table Sync Warning:", e)
-
-
-def serialize_pyq(p: PyqFile) -> dict:
-    return {
-        "id": p.id,
-        "title": p.title,
-        "state_code": p.state_code,
-        "college_id": p.college_id,
-        "branch": p.branch,
-        "semester": p.semester,
-        "exam_year": p.exam_year or "",
-        "subject_code": p.subject_code or "",
-        "file_path": p.file_path,
-        "file_size": p.file_size or "PDF",
-        "price": 0,  # PYQs are always 100% Free
-    }
-
-
 @app.get("/api/pyqs/")
 def get_pyqs(
     state_code: Optional[str] = None,
@@ -1319,9 +1418,8 @@ async def admin_upload_pyq(
 ):
     verify_admin(request)
     try:
-        pdf_ext = os.path.splitext(file.filename or "")[1].strip().lower()
-        if pdf_ext != ".pdf" and file.content_type != "application/pdf":
-            return {"error": "Only PDF files are allowed"}
+        if not is_valid_pdf_upload(file):
+            return {"error": "Only valid PDF files are allowed"}
 
         os.makedirs(PYQ_DIR, exist_ok=True)
         new_pdf_name = f"{uuid.uuid4()}.pdf"
@@ -1383,9 +1481,8 @@ async def admin_update_pyq(
             pyq.subject_code = subject_code.strip().upper()
 
         if file and file.filename:
-            pdf_ext = os.path.splitext(file.filename or "")[1].strip().lower()
-            if pdf_ext != ".pdf" and file.content_type != "application/pdf":
-                return {"error": "Only PDF files are allowed"}
+            if not is_valid_pdf_upload(file):
+                return {"error": "Only valid PDF files are allowed"}
 
             os.makedirs(PYQ_DIR, exist_ok=True)
             new_pdf_name = f"{uuid.uuid4()}.pdf"
@@ -1422,12 +1519,51 @@ def admin_delete_pyq(pyq_id: int, request: Request, db: Session = Depends(get_db
         return {"message": "PYQ deleted successfully"}
     return {"error": "PYQ not found"}
 
-    # ==========================================
-# 10. Dedicated Admin Panel APIs (Overview, All Notes, Users & Premium Control)
+
 # ==========================================
+# 10. Dedicated Admin Auth & Console APIs
+# ==========================================
+class AdminLoginRequest(BaseModel):
+    email: str
+    password: str
+
+
 class AdminTogglePremiumRequest(BaseModel):
     email: str
     make_premium: bool
+
+
+@app.post("/api/admin/login")
+def admin_password_login(data: AdminLoginRequest, request: Request):
+    client_ip = get_client_ip(request)
+    check_admin_rate_limit(client_ip)
+
+    admin_pass = os.getenv("ADMIN_PASSWORD", "").strip()
+    if not admin_pass:
+        raise HTTPException(
+            status_code=503,
+            detail="ADMIN_PASSWORD Render Environment mein set nahi hai."
+        )
+
+    email_ok = hmac.compare_digest(data.email.strip().lower(), ADMIN_EMAIL)
+    pass_ok = hmac.compare_digest(data.password.strip(), admin_pass)
+    if not (email_ok and pass_ok):
+        record_failed_admin_login(client_ip)
+        raise HTTPException(status_code=401, detail="Galat Admin Email ya Password!")
+
+    clear_admin_login_attempts(client_ip)
+    token = create_admin_token(ADMIN_EMAIL)
+    return {"authenticated": True, "email": ADMIN_EMAIL, "token": token}
+
+
+@app.get("/api/admin/me")
+def get_admin_session(request: Request):
+    auth_header = request.headers.get("authorization", "")
+    token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else None
+    email = verify_admin_token(token)
+    if not email:
+        return {"authenticated": False, "email": None}
+    return {"authenticated": True, "email": email}
 
 
 @app.get("/api/admin/overview")
