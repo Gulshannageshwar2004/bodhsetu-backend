@@ -750,6 +750,15 @@ async def record_download(data: DownloadRequest, db: Session = Depends(get_db)):
 
         db.commit()
         db.refresh(user)
+        
+        log_analytics_event(
+            db=db,
+            event_type="download",
+            page_path="/download",
+            item_title=data.title,
+            category=data.type,
+            user_email=data.email,
+        )
         return {"message": "Download recorded successfully", "new_count": user.downloads_count}
     except Exception as e:
         db.rollback()
@@ -1680,3 +1689,272 @@ def admin_toggle_user_premium(
     except Exception as e:
         db.rollback()
         return {"error": str(e)}
+
+        # ==========================================
+# 11. Live Analytics Tracking & Graph APIs (Zero Fake Data, IST Timezone)
+# ==========================================
+from sqlalchemy import DateTime
+
+IST_OFFSET = timedelta(hours=5, minutes=30)
+
+
+class AnalyticsEvent(models.Base):
+    __tablename__ = "analytics_events"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    event_type = Column(String, index=True, nullable=False)  # visit, click, download, payment
+    page_path = Column(String, default="/")
+    item_title = Column(String, default="")
+    category = Column(String, default="")
+    amount = Column(Integer, default=0)
+    user_email = Column(String, default="")
+    device_type = Column(String, default="Desktop")
+    browser = Column(String, default="Other")
+    ip_hash = Column(String, default="")
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+
+try:
+    AnalyticsEvent.__table__.create(bind=engine, checkfirst=True)
+except Exception as e:
+    print("Analytics Table Sync Warning:", e)
+
+
+def _parse_user_agent(ua: str):
+    u = (ua or "").lower()
+    device = "Mobile" if any(k in u for k in ["mobile", "android", "iphone", "ipad"]) else "Desktop"
+    if "edg" in u:
+        browser = "Edge"
+    elif "opr" in u or "opera" in u:
+        browser = "Opera"
+    elif "chrome" in u or "crios" in u:
+        browser = "Chrome"
+    elif "firefox" in u or "fxios" in u:
+        browser = "Firefox"
+    elif "safari" in u:
+        browser = "Safari"
+    else:
+        browser = "Other"
+    return device, browser
+
+
+def _hash_ip(ip: str) -> str:
+    if not ip:
+        return ""
+    return hashlib.sha256(f"{AUTH_SECRET}:{ip}".encode()).hexdigest()[:16]
+
+
+def log_analytics_event(
+    db: Session,
+    event_type: str,
+    page_path: str = "/",
+    item_title: str = "",
+    category: str = "",
+    amount: int = 0,
+    user_email: str = "",
+    request: Optional[Request] = None,
+):
+    try:
+        ua = request.headers.get("user-agent", "") if request else ""
+        device, browser = _parse_user_agent(ua) if request else ("Server", "System")
+        ip_h = _hash_ip(get_client_ip(request)) if request else ""
+        ev = AnalyticsEvent(
+            event_type=event_type.strip().lower()[:30],
+            page_path=(page_path or "/")[:180],
+            item_title=(item_title or "")[:180],
+            category=(category or "")[:60],
+            amount=int(amount or 0),
+            user_email=(user_email or "").strip().lower()[:120],
+            device_type=device,
+            browser=browser,
+            ip_hash=ip_h,
+            created_at=datetime.utcnow(),
+        )
+        db.add(ev)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
+class TrackEventRequest(BaseModel):
+    event_type: str  # only "visit" or "click" allowed from public frontend
+    page_path: Optional[str] = "/"
+    item_title: Optional[str] = ""
+    category: Optional[str] = ""
+    user_email: Optional[str] = ""
+
+
+@app.post("/api/analytics/track")
+def track_public_analytics(
+    data: TrackEventRequest,
+    request: Request,
+    db: Session = Depends(get_db)
+):
+    ev_type = (data.event_type or "").strip().lower()
+    if ev_type not in ("visit", "click"):
+        return {"ok": False, "detail": "Ignored"}
+
+    path = (data.page_path or "/").strip()
+    if path.startswith("/admin"):
+        return {"ok": True, "ignored": "admin_path"}
+
+    log_analytics_event(
+        db=db,
+        event_type=ev_type,
+        page_path=path,
+        item_title=data.item_title or "",
+        category=data.category or "",
+        user_email=data.user_email or "",
+        request=request,
+    )
+    return {"ok": True}
+
+
+@app.get("/api/admin/analytics")
+def get_admin_analytics(
+    request: Request,
+    days: int = 7,
+    db: Session = Depends(get_db)
+):
+    verify_admin(request)
+    days = 30 if days >= 30 else 7
+
+    now_ist = datetime.utcnow() + IST_OFFSET
+    today_date = now_ist.date()
+    start_date = today_date - timedelta(days=days - 1)
+    start_utc = datetime.combine(start_date, datetime.min.time()) - IST_OFFSET
+
+    events = (
+        db.query(AnalyticsEvent)
+        .filter(AnalyticsEvent.created_at >= start_utc)
+        .order_by(AnalyticsEvent.created_at.desc())
+        .all()
+    )
+
+    # Pre-fill EVERY date with strictly 0 (Zero fake data)
+    daily_map = {}
+    ordered_dates = []
+    for i in range(days):
+        d = start_date + timedelta(days=i)
+        key = d.isoformat()
+        ordered_dates.append(key)
+        daily_map[key] = {
+            "date": key,
+            "label": d.strftime("%d %b"),
+            "visits": 0,
+            "clicks": 0,
+            "downloads": 0,
+            "revenue": 0,
+        }
+
+    section_counts = {"Home": 0, "Notes": 0, "Books": 0, "PYQ": 0, "Other": 0}
+    device_counts = {"Mobile": 0, "Desktop": 0}
+    browser_counts = {"Chrome": 0, "Safari": 0, "Edge": 0, "Firefox": 0, "Other": 0}
+    item_stats = {}
+    unique_ips = set()
+
+    total_visits = 0
+    total_clicks = 0
+    total_downloads = 0
+    real_revenue = 0
+    real_orders = 0
+
+    for ev in events:
+        ist_dt = (ev.created_at or datetime.utcnow()) + IST_OFFSET
+        day_key = ist_dt.date().isoformat()
+        bucket = daily_map.get(day_key)
+
+        if ev.event_type == "visit":
+            total_visits += 1
+            if bucket:
+                bucket["visits"] += 1
+            if ev.ip_hash:
+                unique_ips.add(ev.ip_hash)
+
+            p = (ev.page_path or "/").lower()
+            if p == "/" or p.startswith("/?"):
+                section_counts["Home"] += 1
+            elif "/notes" in p:
+                section_counts["Notes"] += 1
+            elif "/pyq" in p:
+                section_counts["PYQ"] += 1
+            elif "/book" in p:
+                section_counts["Books"] += 1
+            else:
+                section_counts["Other"] += 1
+
+            if ev.device_type in device_counts:
+                device_counts[ev.device_type] += 1
+            b_key = ev.browser if ev.browser in browser_counts else "Other"
+            browser_counts[b_key] += 1
+
+        elif ev.event_type == "click":
+            total_clicks += 1
+            if bucket:
+                bucket["clicks"] += 1
+            title = (ev.item_title or "").strip()
+            if title:
+                st = item_stats.setdefault(title, {"title": title, "clicks": 0, "downloads": 0})
+                st["clicks"] += 1
+
+        elif ev.event_type == "download":
+            total_downloads += 1
+            if bucket:
+                bucket["downloads"] += 1
+            title = (ev.item_title or "").strip()
+            if title:
+                st = item_stats.setdefault(title, {"title": title, "clicks": 0, "downloads": 0})
+                st["downloads"] += 1
+
+        elif ev.event_type == "payment":
+            real_orders += 1
+            amt = int(ev.amount or 0)
+            real_revenue += amt
+            if bucket:
+                bucket["revenue"] += amt
+
+    today_bucket = daily_map.get(today_date.isoformat(), {"visits": 0, "clicks": 0, "downloads": 0, "revenue": 0})
+
+    top_items = sorted(
+        item_stats.values(),
+        key=lambda x: (x["downloads"], x["clicks"]),
+        reverse=True
+    )[:8]
+
+    recent_logs = []
+    for ev in events[:15]:
+        ist_dt = (ev.created_at or datetime.utcnow()) + IST_OFFSET
+        recent_logs.append({
+            "id": ev.id,
+            "type": ev.event_type,
+            "page": ev.page_path or "/",
+            "title": ev.item_title or "",
+            "amount": ev.amount or 0,
+            "email": ev.user_email or "Visitor",
+            "device": ev.device_type or "-",
+            "browser": ev.browser or "-",
+            "time": ist_dt.strftime("%d %b, %I:%M %p"),
+        })
+
+    return {
+        "days": days,
+        "summary": {
+            "total_visits": total_visits,
+            "unique_visitors": len(unique_ips),
+            "total_clicks": total_clicks,
+            "total_downloads": total_downloads,
+            "real_revenue": real_revenue,
+            "real_orders": real_orders,
+            "today_visits": today_bucket["visits"],
+            "today_clicks": today_bucket["clicks"],
+            "today_downloads": today_bucket["downloads"],
+            "today_revenue": today_bucket["revenue"],
+        },
+        "daily_series": [daily_map[k] for k in ordered_dates],
+        "section_breakdown": [{"name": k, "count": v} for k, v in section_counts.items()],
+        "device_stats": [{"name": k, "count": v} for k, v in device_counts.items()],
+        "browser_stats": [{"name": k, "count": v} for k, v in browser_counts.items()],
+        "top_items": top_items,
+        "recent_logs": recent_logs,
+    }
