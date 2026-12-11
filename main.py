@@ -14,7 +14,7 @@ from typing import Optional, Dict, List
 from fastapi.responses import RedirectResponse, FileResponse, Response
 import pdf_storage
 import engagement
-app.include_router(engagement.router)
+
 import shutil
 import os
 import re
@@ -101,6 +101,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(engagement.router)
 
 app.add_middleware(
     SessionMiddleware,
