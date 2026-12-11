@@ -13,6 +13,8 @@ from urllib.parse import urlencode, urlparse
 from typing import Optional, Dict, List
 from fastapi.responses import RedirectResponse, FileResponse, Response
 import pdf_storage
+import engagement
+app.include_router(engagement.router)
 import shutil
 import os
 import re
