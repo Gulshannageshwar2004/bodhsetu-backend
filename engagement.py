@@ -1,6 +1,7 @@
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, text
 from sqlalchemy.orm import Session
@@ -20,6 +21,12 @@ def get_db():
         db.close()
 
 
+def _now_ist():
+    return datetime.now(IST).replace(tzinfo=None)
+
+
+# ==================== DATABASE TABLES ====================
+
 class UserReview(models.Base):
     __tablename__ = "user_reviews"
     __table_args__ = {"extend_existing": True}
@@ -28,33 +35,102 @@ class UserReview(models.Base):
     user_email = Column(String, unique=True, index=True, nullable=False)
     user_name = Column(String, nullable=False, default="BodhSetu Student")
     user_avatar = Column(Text, nullable=True)
-    rating = Column(Integer, nullable=False)  # 1 to 5
+    rating = Column(Integer, nullable=False)  # Overall 1 to 5
+    books_rating = Column(Integer, nullable=False, default=5)
+    notes_rating = Column(Integer, nullable=False, default=5)
+    website_rating = Column(Integer, nullable=False, default=5)
     tags = Column(String, nullable=True, default="")
     feedback = Column(Text, nullable=True, default="")
     is_premium = Column(Boolean, default=False)
-    created_at = Column(DateTime, default=lambda: datetime.now(IST).replace(tzinfo=None))
-    updated_at = Column(DateTime, default=lambda: datetime.now(IST).replace(tzinfo=None))
+    created_at = Column(DateTime, default=_now_ist)
+    updated_at = Column(DateTime, default=_now_ist)
 
 
-try:
-    UserReview.__table__.create(bind=engine, checkfirst=True)
-except Exception as e:
-    print("UserReview Table Sync Warning:", e)
+class UserProfileExtra(models.Base):
+    __tablename__ = "user_profile_extras"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_email = Column(String, unique=True, index=True, nullable=False)
+    display_email = Column(String, nullable=True, default="")
+    mobile = Column(String(24), nullable=True, default="")
+    college = Column(String(160), nullable=True, default="")
+    branch = Column(String(80), nullable=True, default="")
+    bio = Column(Text, nullable=True, default="")
+    updated_at = Column(DateTime, default=_now_ist)
 
 
-class ReviewSubmitPayload(BaseModel):
-    email: str
-    rating: int
-    feedback: Optional[str] = ""
-    tags: Optional[str] = ""
+class UserSavedItem(models.Base):
+    __tablename__ = "user_saved_items"
+    __table_args__ = {"extend_existing": True}
 
+    id = Column(Integer, primary_key=True, index=True)
+    user_email = Column(String, index=True, nullable=False)
+    list_type = Column(String(20), nullable=False, default="saved")  # "wishlist" or "saved"
+    item_kind = Column(String(30), nullable=False, default="book")   # "book", "note", "pyq"
+    item_id = Column(Integer, nullable=False, default=0)
+    title = Column(String(255), nullable=False)
+    category = Column(String(100), nullable=True, default="")
+    thumbnail_url = Column(Text, nullable=True, default="")
+    target_url = Column(Text, nullable=True, default="")
+    created_at = Column(DateTime, default=_now_ist)
+
+
+class UserActivityLog(models.Base):
+    __tablename__ = "user_activity_logs"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_email = Column(String, index=True, nullable=False)
+    action_type = Column(String(24), nullable=False, default="visit")  # "visit", "read", "download"
+    item_kind = Column(String(30), nullable=False, default="page")     # "book", "note", "pyq", "page"
+    item_id = Column(Integer, nullable=False, default=0)
+    title = Column(String(255), nullable=False)
+    url = Column(Text, nullable=True, default="")
+    created_at = Column(DateTime, default=_now_ist)
+
+
+# Safe auto-create + additive column migration (SQLAlchemy 2.x compatible)
+def _sync_engagement_schema():
+    for tbl in (
+        UserReview.__table__,
+        UserProfileExtra.__table__,
+        UserSavedItem.__table__,
+        UserActivityLog.__table__,
+    ):
+        try:
+            tbl.create(bind=engine, checkfirst=True)
+        except Exception as e:
+            print(f"Table Sync Warning ({tbl.name}):", e)
+
+    alter_statements = [
+        "ALTER TABLE user_reviews ADD COLUMN IF NOT EXISTS books_rating INTEGER DEFAULT 5",
+        "ALTER TABLE user_reviews ADD COLUMN IF NOT EXISTS notes_rating INTEGER DEFAULT 5",
+        "ALTER TABLE user_reviews ADD COLUMN IF NOT EXISTS website_rating INTEGER DEFAULT 5",
+    ]
+    for stmt in alter_statements:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(stmt))
+        except Exception:
+            pass
+
+
+_sync_engagement_schema()
+
+
+# ==================== HELPERS ====================
 
 def _user_is_premium(user) -> bool:
     if not user:
         return False
     if bool(getattr(user, "is_premium", False)):
         return True
-    plan = str(getattr(user, "subscription_plan", "") or getattr(user, "plan", "") or "").lower()
+    plan = str(
+        getattr(user, "subscription_plan", "")
+        or getattr(user, "plan", "")
+        or ""
+    ).lower()
     return "premium" in plan or "yearly" in plan
 
 
@@ -69,21 +145,117 @@ def _format_ist_date(dt_val) -> str:
         return str(dt_val)[:10]
 
 
+def _format_ist_datetime(dt_val) -> str:
+    if not dt_val:
+        return "-"
+    try:
+        if isinstance(dt_val, str):
+            dt_val = datetime.fromisoformat(dt_val.replace("Z", "+00:00"))
+        return dt_val.strftime("%d %b, %I:%M %p")
+    except Exception:
+        return str(dt_val)[:16]
+
+
+def _clamp_star(val: Optional[int], default: int = 5) -> int:
+    try:
+        n = int(val if val is not None else default)
+        return max(1, min(5, n))
+    except Exception:
+        return default
+
+
+def _is_admin_email(email: str, db: Session) -> bool:
+    clean = (email or "").strip().lower()
+    if not clean:
+        return False
+    env_admins = {
+        e.strip().lower()
+        for e in (
+            os.getenv("ADMIN_EMAIL", "")
+            + ","
+            + os.getenv("ADMIN_EMAILS", "")
+        ).split(",")
+        if e.strip()
+    }
+    if clean in env_admins:
+        return True
+    user = db.query(models.User).filter(models.User.email == clean).first()
+    if user and (
+        bool(getattr(user, "is_admin", False))
+        or str(getattr(user, "role", "")).lower() == "admin"
+    ):
+        return True
+    return False
+
+
+# ==================== PAYLOAD MODELS ====================
+
+class ReviewSubmitPayload(BaseModel):
+    email: str
+    rating: Optional[int] = None
+    books_rating: Optional[int] = 5
+    notes_rating: Optional[int] = 5
+    website_rating: Optional[int] = 5
+    feedback: Optional[str] = ""
+    tags: Optional[str] = ""
+
+
+class ProfileUpdatePayload(BaseModel):
+    email: str
+    name: Optional[str] = None
+    display_email: Optional[str] = None
+    mobile: Optional[str] = None
+    college: Optional[str] = None
+    branch: Optional[str] = None
+    bio: Optional[str] = None
+
+
+class SavedItemPayload(BaseModel):
+    email: str
+    list_type: str = "saved"  # "wishlist" or "saved"
+    item_kind: str = "book"   # "book", "note", "pyq"
+    item_id: int = 0
+    title: str
+    category: Optional[str] = ""
+    thumbnail_url: Optional[str] = ""
+    target_url: Optional[str] = ""
+
+
+class ActivityLogPayload(BaseModel):
+    email: str
+    action_type: str = "visit"  # "visit", "read", "download"
+    item_kind: str = "page"     # "book", "note", "pyq", "page"
+    item_id: int = 0
+    title: str
+    url: Optional[str] = ""
+
+
+# ==================== REVIEWS & ADMIN MODERATION ====================
+
 @router.post("/api/reviews/submit")
 def submit_review(payload: ReviewSubmitPayload, db: Session = Depends(get_db)):
     email = (payload.email or "").strip().lower()
     if not email:
         raise HTTPException(status_code=401, detail="Login required to submit review")
-    if payload.rating < 1 or payload.rating > 5:
-        raise HTTPException(status_code=400, detail="Rating must be between 1 and 5")
 
     user = db.query(models.User).filter(models.User.email == email).first()
     if not user:
-        raise HTTPException(status_code=401, detail="Only registered logged-in users can submit a review")
+        raise HTTPException(
+            status_code=401, detail="Only registered logged-in users can submit a review"
+        )
+
+    b_star = _clamp_star(payload.books_rating, 5)
+    n_star = _clamp_star(payload.notes_rating, 5)
+    w_star = _clamp_star(payload.website_rating, 5)
+    overall = (
+        _clamp_star(payload.rating, 5)
+        if payload.rating is not None
+        else max(1, min(5, round((b_star + n_star + w_star) / 3)))
+    )
 
     clean_feedback = (payload.feedback or "").strip()[:600]
-    clean_tags = (payload.tags or "").strip()[:200]
-    now_ist = datetime.now(IST).replace(tzinfo=None)
+    clean_tags = (payload.tags or "").strip()[:220]
+    now_ist = _now_ist()
     user_name = getattr(user, "name", None) or email.split("@")[0]
     user_avatar = getattr(user, "profile_image", None)
     is_prem = _user_is_premium(user)
@@ -92,7 +264,10 @@ def submit_review(payload: ReviewSubmitPayload, db: Session = Depends(get_db)):
     is_first_review = existing is None
 
     if existing:
-        existing.rating = payload.rating
+        existing.rating = overall
+        existing.books_rating = b_star
+        existing.notes_rating = n_star
+        existing.website_rating = w_star
         existing.feedback = clean_feedback
         existing.tags = clean_tags
         existing.user_name = user_name
@@ -105,7 +280,10 @@ def submit_review(payload: ReviewSubmitPayload, db: Session = Depends(get_db)):
                 user_email=email,
                 user_name=user_name,
                 user_avatar=user_avatar,
-                rating=payload.rating,
+                rating=overall,
+                books_rating=b_star,
+                notes_rating=n_star,
+                website_rating=w_star,
                 tags=clean_tags,
                 feedback=clean_feedback,
                 is_premium=is_prem,
@@ -113,7 +291,6 @@ def submit_review(payload: ReviewSubmitPayload, db: Session = Depends(get_db)):
                 updated_at=now_ist,
             )
         )
-        # First review par user ko +1 review count & +20 reward points
         if hasattr(user, "reviews"):
             user.reviews = int(getattr(user, "reviews", 0) or 0) + 1
         if hasattr(user, "points"):
@@ -124,6 +301,7 @@ def submit_review(payload: ReviewSubmitPayload, db: Session = Depends(get_db)):
         "message": "Thank you for your feedback! 🎉",
         "reward_points": 20 if is_first_review else 0,
         "updated": not is_first_review,
+        "overall_rating": overall,
     }
 
 
@@ -140,7 +318,10 @@ def get_my_review_status(email: str, db: Session = Depends(get_db)):
     return {
         "has_reviewed": True,
         "review": {
-            "rating": row.rating,
+            "rating": int(row.rating or 5),
+            "books_rating": int(row.books_rating or row.rating or 5),
+            "notes_rating": int(row.notes_rating or row.rating or 5),
+            "website_rating": int(row.website_rating or row.rating or 5),
             "feedback": row.feedback or "",
             "tags": row.tags or "",
             "updated_at": _format_ist_date(row.updated_at or row.created_at),
@@ -155,9 +336,16 @@ def get_public_reviews(limit: int = 30, db: Session = Depends(get_db)):
     distribution = {"5": 0, "4": 0, "3": 0, "2": 0, "1": 0}
 
     rating_sum = 0
+    books_sum = 0
+    notes_sum = 0
+    website_sum = 0
+
     for r in rows:
-        star = max(1, min(5, int(r.rating or 5)))
+        star = _clamp_star(r.rating, 5)
         rating_sum += star
+        books_sum += _clamp_star(r.books_rating, star)
+        notes_sum += _clamp_star(r.notes_rating, star)
+        website_sum += _clamp_star(r.website_rating, star)
         distribution[str(star)] += 1
 
     avg_rating = round(rating_sum / total, 1) if total > 0 else 0.0
@@ -167,7 +355,10 @@ def get_public_reviews(limit: int = 30, db: Session = Depends(get_db)):
             "id": r.id,
             "name": r.user_name or "Student",
             "avatar": r.user_avatar,
-            "rating": int(r.rating),
+            "rating": int(r.rating or 5),
+            "books_rating": int(r.books_rating or r.rating or 5),
+            "notes_rating": int(r.notes_rating or r.rating or 5),
+            "website_rating": int(r.website_rating or r.rating or 5),
             "tags": [t.strip() for t in (r.tags or "").split(",") if t.strip()],
             "feedback": r.feedback or "",
             "is_premium": bool(r.is_premium),
@@ -178,26 +369,78 @@ def get_public_reviews(limit: int = 30, db: Session = Depends(get_db)):
 
     return {
         "average_rating": avg_rating,
+        "category_averages": {
+            "books": round(books_sum / total, 1) if total > 0 else 0.0,
+            "notes": round(notes_sum / total, 1) if total > 0 else 0.0,
+            "website": round(website_sum / total, 1) if total > 0 else 0.0,
+        },
         "total_reviews": total,
         "distribution": distribution,
         "reviews": reviews_list,
     }
 
 
-@router.get("/api/user/live-summary")
-def get_user_live_summary(email: str, db: Session = Depends(get_db)):
-    clean_email = (email or "").strip().lower()
-    if not clean_email:
-        raise HTTPException(status_code=400, detail="Email required")
+@router.get("/api/admin/reviews")
+def get_admin_reviews(
+    admin_email: str = Query(default=""), db: Session = Depends(get_db)
+):
+    rows = db.query(UserReview).order_by(UserReview.updated_at.desc()).all()
+    total = len(rows)
+    avg_overall = round(sum(int(r.rating or 5) for r in rows) / total, 1) if total else 0.0
+    avg_books = round(sum(int(r.books_rating or r.rating or 5) for r in rows) / total, 1) if total else 0.0
+    avg_notes = round(sum(int(r.notes_rating or r.rating or 5) for r in rows) / total, 1) if total else 0.0
+    avg_website = round(sum(int(r.website_rating or r.rating or 5) for r in rows) / total, 1) if total else 0.0
 
-    user = db.query(models.User).filter(models.User.email == clean_email).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
+    return {
+        "summary": {
+            "total": total,
+            "overall": avg_overall,
+            "books": avg_books,
+            "notes": avg_notes,
+            "website": avg_website,
+        },
+        "reviews": [
+            {
+                "id": r.id,
+                "user_email": r.user_email,
+                "user_name": r.user_name or "Student",
+                "user_avatar": r.user_avatar,
+                "rating": int(r.rating or 5),
+                "books_rating": int(r.books_rating or r.rating or 5),
+                "notes_rating": int(r.notes_rating or r.rating or 5),
+                "website_rating": int(r.website_rating or r.rating or 5),
+                "tags": [t.strip() for t in (r.tags or "").split(",") if t.strip()],
+                "feedback": r.feedback or "",
+                "is_premium": bool(r.is_premium),
+                "date": _format_ist_datetime(r.updated_at or r.created_at),
+            }
+            for r in rows
+        ],
+    }
 
+
+@router.delete("/api/admin/reviews/{review_id}")
+def delete_admin_review(
+    review_id: int,
+    admin_email: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    if admin_email and not _is_admin_email(admin_email, db):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    row = db.query(UserReview).filter(UserReview.id == review_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Review not found")
+    db.delete(row)
+    db.commit()
+    return {"message": "Review deleted successfully"}
+
+
+# ==================== LIVE SUMMARY + FULL PROFILE ====================
+
+def _build_live_summary(user, clean_email: str, db: Session):
     is_prem = _user_is_premium(user)
-    now_ist = datetime.now(IST).replace(tzinfo=None)
+    now_ist = _now_ist()
 
-    # Start & Expiry dates safely resolve karo
     expiry_dt = (
         getattr(user, "premium_expiry", None)
         or getattr(user, "subscription_expiry", None)
@@ -212,12 +455,13 @@ def get_user_live_summary(email: str, db: Session = Depends(get_db)):
 
     if isinstance(expiry_dt, str):
         try:
-            expiry_dt = datetime.fromisoformat(expiry_dt.replace("Z", "+00:00")).replace(tzinfo=None)
+            expiry_dt = datetime.fromisoformat(
+                expiry_dt.replace("Z", "+00:00")
+            ).replace(tzinfo=None)
         except Exception:
             expiry_dt = None
 
     if is_prem and not expiry_dt:
-        # Agar expiry column null hai toh start date se 365 din calculate karo
         base_start = start_dt if isinstance(start_dt, datetime) else now_ist
         expiry_dt = base_start + timedelta(days=365)
 
@@ -228,7 +472,6 @@ def get_user_live_summary(email: str, db: Session = Depends(get_db)):
         days_remaining = max(0, delta_days)
         validity_percent = max(0, min(100, round((days_remaining / 365) * 100)))
 
-    # Purchased items / history breakdown
     purchased_items = getattr(user, "purchased_items", None) or []
     if not isinstance(purchased_items, list):
         purchased_items = []
@@ -258,7 +501,6 @@ def get_user_live_summary(email: str, db: Session = Depends(get_db)):
         elif "note" in item_type or "pyq" in item_type:
             free_notes_used += 1
 
-    # Reviews count from UserReview table
     my_review = db.query(UserReview).filter(UserReview.user_email == clean_email).first()
     reviews_count = max(int(getattr(user, "reviews", 0) or 0), 1 if my_review else 0)
 
@@ -270,7 +512,6 @@ def get_user_live_summary(email: str, db: Session = Depends(get_db)):
     if points == 0:
         points = (total_downloads * 10) + (reviews_count * 20)
 
-    # Optional: latest verified Razorpay payment info from analytics_events (safe fallback)
     last_payment_amount = 499 if is_prem else 0
     try:
         pay_row = db.execute(
@@ -310,3 +551,232 @@ def get_user_live_summary(email: str, db: Session = Depends(get_db)):
         "has_reviewed": my_review is not None,
         "my_rating": int(my_review.rating) if my_review else 0,
     }
+
+
+@router.get("/api/user/live-summary")
+def get_user_live_summary(email: str, db: Session = Depends(get_db)):
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        raise HTTPException(status_code=400, detail="Email required")
+    user = db.query(models.User).filter(models.User.email == clean_email).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return _build_live_summary(user, clean_email, db)
+
+
+@router.get("/api/profile/full")
+def get_full_profile(email: str, db: Session = Depends(get_db)):
+    clean_email = (email or "").strip().lower()
+    if not clean_email:
+        raise HTTPException(status_code=400, detail="Email required")
+
+    user = db.query(models.User).filter(models.User.email == clean_email).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    extra = (
+        db.query(UserProfileExtra)
+        .filter(UserProfileExtra.user_email == clean_email)
+        .first()
+    )
+    my_review = (
+        db.query(UserReview).filter(UserReview.user_email == clean_email).first()
+    )
+    saved_rows = (
+        db.query(UserSavedItem)
+        .filter(UserSavedItem.user_email == clean_email)
+        .order_by(UserSavedItem.created_at.desc())
+        .all()
+    )
+    activity_rows = (
+        db.query(UserActivityLog)
+        .filter(UserActivityLog.user_email == clean_email)
+        .order_by(UserActivityLog.created_at.desc())
+        .limit(80)
+        .all()
+    )
+
+    summary = _build_live_summary(user, clean_email, db)
+    purchased_items = getattr(user, "purchased_items", None) or []
+    if not isinstance(purchased_items, list):
+        purchased_items = []
+
+    wishlist = []
+    saved_list = []
+    for s in saved_rows:
+        obj = {
+            "id": s.id,
+            "list_type": s.list_type,
+            "item_kind": s.item_kind,
+            "item_id": s.item_id,
+            "title": s.title,
+            "category": s.category or "",
+            "thumbnail_url": s.thumbnail_url or "",
+            "target_url": s.target_url or "",
+            "date": _format_ist_date(s.created_at),
+        }
+        if s.list_type == "wishlist":
+            wishlist.append(obj)
+        else:
+            saved_list.append(obj)
+
+    visits_count = sum(1 for a in activity_rows if a.action_type == "visit")
+    reads_count = sum(1 for a in activity_rows if a.action_type == "read")
+    dl_logs_count = sum(1 for a in activity_rows if a.action_type == "download")
+
+    return {
+        "profile": {
+            "login_email": clean_email,
+            "display_email": (extra.display_email if extra and extra.display_email else clean_email),
+            "name": getattr(user, "name", None) or "Student",
+            "profile_image": getattr(user, "profile_image", None),
+            "mobile": extra.mobile if extra else "",
+            "college": extra.college if extra else "",
+            "branch": extra.branch if extra else "",
+            "bio": extra.bio if extra else "",
+        },
+        "summary": summary,
+        "my_review": (
+            {
+                "rating": int(my_review.rating or 5),
+                "books_rating": int(my_review.books_rating or my_review.rating or 5),
+                "notes_rating": int(my_review.notes_rating or my_review.rating or 5),
+                "website_rating": int(my_review.website_rating or my_review.rating or 5),
+                "tags": [t.strip() for t in (my_review.tags or "").split(",") if t.strip()],
+                "feedback": my_review.feedback or "",
+                "updated_at": _format_ist_date(my_review.updated_at or my_review.created_at),
+            }
+            if my_review
+            else None
+        ),
+        "wishlist": wishlist,
+        "saved": saved_list,
+        "downloads": purchased_items[:50],
+        "activity_counts": {
+            "visits": visits_count,
+            "reads": reads_count,
+            "downloads": max(summary["stats"]["total_downloads"], dl_logs_count),
+        },
+        "activities": [
+            {
+                "id": a.id,
+                "action_type": a.action_type,
+                "item_kind": a.item_kind,
+                "item_id": a.item_id,
+                "title": a.title,
+                "url": a.url or "",
+                "time": _format_ist_datetime(a.created_at),
+            }
+            for a in activity_rows
+        ],
+    }
+
+
+@router.put("/api/profile/update")
+def update_full_profile(payload: ProfileUpdatePayload, db: Session = Depends(get_db)):
+    clean_email = (payload.email or "").strip().lower()
+    if not clean_email:
+        raise HTTPException(status_code=400, detail="Email required")
+
+    user = db.query(models.User).filter(models.User.email == clean_email).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if payload.name is not None and payload.name.strip():
+        user.name = payload.name.strip()[:80]
+        # Keep review display name in sync too
+        rev = db.query(UserReview).filter(UserReview.user_email == clean_email).first()
+        if rev:
+            rev.user_name = user.name
+
+    extra = (
+        db.query(UserProfileExtra)
+        .filter(UserProfileExtra.user_email == clean_email)
+        .first()
+    )
+    if not extra:
+        extra = UserProfileExtra(user_email=clean_email)
+        db.add(extra)
+
+    if payload.display_email is not None:
+        extra.display_email = payload.display_email.strip()[:120]
+    if payload.mobile is not None:
+        extra.mobile = payload.mobile.strip()[:20]
+    if payload.college is not None:
+        extra.college = payload.college.strip()[:160]
+    if payload.branch is not None:
+        extra.branch = payload.branch.strip()[:80]
+    if payload.bio is not None:
+        extra.bio = payload.bio.strip()[:400]
+    extra.updated_at = _now_ist()
+
+    db.commit()
+    return {
+        "message": "Profile updated successfully! ✅",
+        "name": getattr(user, "name", None),
+        "display_email": extra.display_email or clean_email,
+        "mobile": extra.mobile or "",
+    }
+
+
+@router.post("/api/profile/saved/toggle")
+def toggle_saved_item(payload: SavedItemPayload, db: Session = Depends(get_db)):
+    clean_email = (payload.email or "").strip().lower()
+    if not clean_email:
+        raise HTTPException(status_code=401, detail="Login required")
+
+    list_type = "wishlist" if payload.list_type == "wishlist" else "saved"
+    existing = (
+        db.query(UserSavedItem)
+        .filter(
+            UserSavedItem.user_email == clean_email,
+            UserSavedItem.list_type == list_type,
+            UserSavedItem.item_kind == payload.item_kind,
+            UserSavedItem.item_id == payload.item_id,
+            UserSavedItem.title == payload.title,
+        )
+        .first()
+    )
+
+    if existing:
+        db.delete(existing)
+        db.commit()
+        return {"saved": False, "list_type": list_type}
+
+    db.add(
+        UserSavedItem(
+            user_email=clean_email,
+            list_type=list_type,
+            item_kind=payload.item_kind,
+            item_id=payload.item_id,
+            title=payload.title[:250],
+            category=(payload.category or "")[:100],
+            thumbnail_url=payload.thumbnail_url or "",
+            target_url=payload.target_url or "",
+            created_at=_now_ist(),
+        )
+    )
+    db.commit()
+    return {"saved": True, "list_type": list_type}
+
+
+@router.post("/api/profile/activity/log")
+def log_user_activity(payload: ActivityLogPayload, db: Session = Depends(get_db)):
+    clean_email = (payload.email or "").strip().lower()
+    if not clean_email:
+        return {"ok": False}
+
+    action = payload.action_type if payload.action_type in ("visit", "read", "download") else "visit"
+    db.add(
+        UserActivityLog(
+            user_email=clean_email,
+            action_type=action,
+            item_kind=(payload.item_kind or "page")[:30],
+            item_id=int(payload.item_id or 0),
+            title=(payload.title or "BodhSetu")[:250],
+            url=payload.url or "",
+            created_at=_now_ist(),
+        )
+    )
+    db.commit()
+    return {"ok": True}
