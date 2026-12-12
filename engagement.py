@@ -780,3 +780,258 @@ def log_user_activity(payload: ActivityLogPayload, db: Session = Depends(get_db)
     )
     db.commit()
     return {"ok": True}
+
+    # ==================== BOOK DETAIL PAGE & BOOK-SPECIFIC REVIEWS ====================
+
+class BookMeta(models.Base):
+    __tablename__ = "book_meta"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    book_id = Column(Integer, unique=True, index=True, nullable=False)
+    author = Column(String(160), nullable=True, default="")
+    language = Column(String(60), nullable=True, default="Hindi / English")
+    description = Column(Text, nullable=True, default="")
+    updated_at = Column(DateTime, default=_now_ist)
+
+
+class BookReview(models.Base):
+    __tablename__ = "book_reviews"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    book_id = Column(Integer, index=True, nullable=False)
+    user_email = Column(String, index=True, nullable=False)
+    user_name = Column(String, nullable=False, default="BodhSetu Student")
+    user_avatar = Column(Text, nullable=True)
+    rating = Column(Integer, nullable=False, default=5)
+    comment = Column(Text, nullable=True, default="")
+    is_premium = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=_now_ist)
+    updated_at = Column(DateTime, default=_now_ist)
+
+
+for _tbl in (BookMeta.__table__, BookReview.__table__):
+    try:
+        _tbl.create(bind=engine, checkfirst=True)
+    except Exception as _e:
+        print(f"Book Table Sync Warning ({_tbl.name}):", _e)
+
+
+class BookReviewPayload(BaseModel):
+    email: str
+    rating: int = 5
+    comment: Optional[str] = ""
+
+
+class BookMetaPayload(BaseModel):
+    admin_email: Optional[str] = ""
+    author: Optional[str] = ""
+    language: Optional[str] = ""
+    description: Optional[str] = ""
+
+
+def _default_book_description(title: str, category: str) -> str:
+    cat = (category or "General Reading").strip()
+    return (
+        f"{title} ek popular {cat} e-book hai jo BodhSetu Digital Library mein "
+        f"students ke liye 100% FREE available hai. Aap ise bina kisi charge ke "
+        f"direct online padh sakte hain ya offline revision aur reading ke liye "
+        f"clean PDF format mein download kar sakte hain."
+    )
+
+
+@router.get("/api/books/{book_id}/detail")
+def get_book_detail(book_id: int, db: Session = Depends(get_db)):
+    book = db.query(models.Book).filter(models.Book.id == book_id).first()
+    if not book:
+        raise HTTPException(status_code=404, detail="Book not found")
+
+    meta = db.query(BookMeta).filter(BookMeta.book_id == book_id).first()
+    title = getattr(book, "title", "Untitled Book") or "Untitled Book"
+    category = getattr(book, "category", "E-Book") or "E-Book"
+
+    description = (
+        meta.description.strip()
+        if meta and meta.description and meta.description.strip()
+        else _default_book_description(title, category)
+    )
+    author = (meta.author.strip() if meta and meta.author else "") or "BodhSetu Library"
+    language = (meta.language.strip() if meta and meta.language else "") or "Hindi / English"
+
+    review_rows = (
+        db.query(BookReview)
+        .filter(BookReview.book_id == book_id)
+        .order_by(BookReview.updated_at.desc())
+        .all()
+    )
+    total_reviews = len(review_rows)
+    distribution = {"5": 0, "4": 0, "3": 0, "2": 0, "1": 0}
+    rating_sum = 0
+    for r in review_rows:
+        star = _clamp_star(r.rating, 5)
+        rating_sum += star
+        distribution[str(star)] += 1
+
+    avg_rating = round(rating_sum / total_reviews, 1) if total_reviews > 0 else 0.0
+
+    # Related books (same category first, then other books)
+    other_books = (
+        db.query(models.Book)
+        .filter(models.Book.id != book_id)
+        .order_by(models.Book.id.desc())
+        .all()
+    )
+    same_cat = [
+        b for b in other_books
+        if str(getattr(b, "category", "") or "").lower() == str(category).lower()
+    ]
+    diff_cat = [
+        b for b in other_books
+        if str(getattr(b, "category", "") or "").lower() != str(category).lower()
+    ]
+    related = (same_cat + diff_cat)[:6]
+
+    return {
+        "book": {
+            "id": book.id,
+            "title": title,
+            "category": category,
+            "thumbnail_path": getattr(book, "thumbnail_path", None) or "",
+            "file_size": getattr(book, "file_size", None) or "PDF",
+            "author": author,
+            "language": language,
+            "description": description,
+            "price": 0,
+        },
+        "ratings": {
+            "average": avg_rating,
+            "total": total_reviews,
+            "distribution": distribution,
+        },
+        "reviews": [
+            {
+                "id": r.id,
+                "user_email": r.user_email,
+                "name": r.user_name or "Student",
+                "avatar": r.user_avatar,
+                "rating": int(r.rating or 5),
+                "comment": r.comment or "",
+                "is_premium": bool(r.is_premium),
+                "date": _format_ist_date(r.updated_at or r.created_at),
+            }
+            for r in review_rows[:40]
+        ],
+        "related_books": [
+            {
+                "id": b.id,
+                "title": getattr(b, "title", "Book"),
+                "category": getattr(b, "category", "") or "",
+                "thumbnail_path": getattr(b, "thumbnail_path", None) or "",
+                "file_size": getattr(b, "file_size", None) or "PDF",
+            }
+            for b in related
+        ],
+    }
+
+
+@router.post("/api/books/{book_id}/reviews")
+def submit_book_review(
+    book_id: int, payload: BookReviewPayload, db: Session = Depends(get_db)
+):
+    email = (payload.email or "").strip().lower()
+    if not email:
+        raise HTTPException(status_code=401, detail="Login required to review this book")
+
+    user = db.query(models.User).filter(models.User.email == email).first()
+    if not user:
+        raise HTTPException(status_code=401, detail="Registered student login required")
+
+    book = db.query(models.Book).filter(models.Book.id == book_id).first()
+    if not book:
+        raise HTTPException(status_code=404, detail="Book not found")
+
+    star = _clamp_star(payload.rating, 5)
+    clean_comment = (payload.comment or "").strip()[:600]
+    now_ist = _now_ist()
+    user_name = getattr(user, "name", None) or email.split("@")[0]
+    user_avatar = getattr(user, "profile_image", None)
+    is_prem = _user_is_premium(user)
+
+    existing = (
+        db.query(BookReview)
+        .filter(BookReview.book_id == book_id, BookReview.user_email == email)
+        .first()
+    )
+    is_first = existing is None
+
+    if existing:
+        existing.rating = star
+        existing.comment = clean_comment
+        existing.user_name = user_name
+        existing.user_avatar = user_avatar
+        existing.is_premium = is_prem
+        existing.updated_at = now_ist
+    else:
+        db.add(
+            BookReview(
+                book_id=book_id,
+                user_email=email,
+                user_name=user_name,
+                user_avatar=user_avatar,
+                rating=star,
+                comment=clean_comment,
+                is_premium=is_prem,
+                created_at=now_ist,
+                updated_at=now_ist,
+            )
+        )
+        if hasattr(user, "points"):
+            user.points = int(getattr(user, "points", 0) or 0) + 10
+
+    db.commit()
+    return {
+        "message": "Book review saved! ⭐",
+        "reward_points": 10 if is_first else 0,
+        "updated": not is_first,
+    }
+
+
+@router.put("/api/admin/books/{book_id}/meta")
+def update_book_meta(
+    book_id: int, payload: BookMetaPayload, db: Session = Depends(get_db)
+):
+    book = db.query(models.Book).filter(models.Book.id == book_id).first()
+    if not book:
+        raise HTTPException(status_code=404, detail="Book not found")
+
+    meta = db.query(BookMeta).filter(BookMeta.book_id == book_id).first()
+    if not meta:
+        meta = BookMeta(book_id=book_id)
+        db.add(meta)
+
+    if payload.author is not None:
+        meta.author = payload.author.strip()[:160]
+    if payload.language is not None:
+        meta.language = payload.language.strip()[:60]
+    if payload.description is not None:
+        meta.description = payload.description.strip()[:2000]
+    meta.updated_at = _now_ist()
+    db.commit()
+    return {"message": "Book details updated ✅"}
+
+
+@router.delete("/api/admin/book-reviews/{review_id}")
+def delete_book_review(
+    review_id: int,
+    admin_email: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    if admin_email and not _is_admin_email(admin_email, db):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    row = db.query(BookReview).filter(BookReview.id == review_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Review not found")
+    db.delete(row)
+    db.commit()
+    return {"message": "Book review deleted"}
