@@ -14,7 +14,6 @@ from typing import Optional, Dict, List
 from fastapi.responses import RedirectResponse, FileResponse, Response
 import pdf_storage
 import engagement
-
 import shutil
 import os
 import re
@@ -866,9 +865,8 @@ def delete_old_note(note_id: int, request: Request, admin_email: str = None, db:
 def get_notes_by_subject(subject: str, db: Session = Depends(get_db)):
     return db.query(models.NoteFile).filter(models.NoteFile.subject == subject).all()
 
-
 # ==========================================
-# 6. Admin Books Upload, Update & Delete (100% Free)
+# 6. Admin Books Upload, Update & Delete (100% Free — Supabase Permanent Storage)
 # ==========================================
 @app.api_route("/api/books/file/{book_id}", methods=["GET", "HEAD"])
 def serve_book_pdf(
@@ -891,14 +889,29 @@ def serve_book_pdf(
                 return Response(status_code=200, media_type="application/pdf")
         raise HTTPException(status_code=404, detail="Book PDF not found")
 
+    # 1. Primary: Supabase Private Bucket (auto-migrates legacy DB copies too)
     pdf_bytes = pdf_storage.get_pdf_from_db(db, file_key)
     if pdf_bytes:
         return pdf_storage.build_pdf_response(pdf_bytes, book.title, download=bool(download))
 
-    # Fallback for any older local file
+    # 2. Fallback: Older local disk file (if found, auto-rescue to Supabase permanently)
     if getattr(book, "file_path", "") and "/static/uploads/books/pdfs/" in book.file_path:
         local_p = os.path.join(BOOKS_PDF_DIR, os.path.basename(book.file_path))
         if os.path.exists(local_p):
+            try:
+                with open(local_p, "rb") as f:
+                    local_bytes = f.read()
+                if local_bytes:
+                    try:
+                        pdf_storage.save_pdf_to_db(db, file_key, local_bytes)
+                        book.file_path = f"{BACKEND_URL.rstrip('/')}/api/books/file/{book.id}"
+                        db.commit()
+                    except Exception as mig_err:
+                        db.rollback()
+                        print(f"Book #{book.id} local-to-supabase rescue warning:", mig_err)
+                    return pdf_storage.build_pdf_response(local_bytes, book.title, download=bool(download))
+            except Exception:
+                pass
             disp = "attachment" if download else "inline"
             clean_title = re.sub(r"[^a-zA-Z0-9_\- ]+", "", book.title or "book").strip() or "book"
             return FileResponse(
@@ -907,7 +920,10 @@ def serve_book_pdf(
                 headers={"Content-Disposition": f'{disp}; filename="{clean_title}.pdf"'}
             )
 
-    raise HTTPException(status_code=404, detail="Book PDF file not found on server. Please re-upload from Admin Panel.")
+    raise HTTPException(
+        status_code=404,
+        detail="Book PDF file not found on server. Please re-upload from Admin Panel."
+    )
 
 
 @app.post("/api/admin/upload-book/")
@@ -923,6 +939,7 @@ async def admin_upload_book(
     db: Session = Depends(get_db)
 ):
     verify_admin(request)
+    uploaded_file_key: Optional[str] = None
     try:
         pdf_bytes = await pdf_storage.validate_and_read_pdf(file)
 
@@ -934,7 +951,7 @@ async def admin_upload_book(
 
         new_book = models.BookFile(
             title=title.strip(),
-            category=category,
+            category=category.strip(),
             thumbnail_path=final_thumb_path,
             file_path="pending",
             file_size=pdf_storage.format_size_mb(len(pdf_bytes)),
@@ -943,17 +960,27 @@ async def admin_upload_book(
         db.add(new_book)
         db.flush()
 
-        pdf_storage.save_pdf_to_db(db, f"book:{new_book.id}", pdf_bytes)
-        new_book.file_path = f"{BACKEND_URL}/api/books/file/{new_book.id}"
+        uploaded_file_key = f"book:{new_book.id}"
+        pdf_storage.save_pdf_to_db(db, uploaded_file_key, pdf_bytes)
+        new_book.file_path = f"{BACKEND_URL.rstrip('/')}/api/books/file/{new_book.id}"
 
         db.commit()
         db.refresh(new_book)
-        return {"message": "Book Uploaded Successfully", "book": new_book}
+        return {
+            "message": "Book Uploaded Successfully",
+            "book": new_book,
+            "storage": "supabase" if pdf_storage.is_supabase_configured() else "database",
+        }
     except HTTPException:
         db.rollback()
         raise
     except Exception as e:
         db.rollback()
+        if uploaded_file_key:
+            try:
+                pdf_storage.delete_pdf_from_db(db, uploaded_file_key)
+            except Exception:
+                pass
         return {"error": f"Upload error: {str(e)}"}
 
 
@@ -1002,12 +1029,16 @@ async def update_book(
                 safe_remove_file(os.path.join(BOOKS_PDF_DIR, os.path.basename(old_pdf)))
 
             pdf_storage.save_pdf_to_db(db, f"book:{book.id}", pdf_bytes)
-            book.file_path = f"{BACKEND_URL}/api/books/file/{book.id}"
+            book.file_path = f"{BACKEND_URL.rstrip('/')}/api/books/file/{book.id}"
             book.file_size = pdf_storage.format_size_mb(len(pdf_bytes))
 
         db.commit()
         db.refresh(book)
-        return {"message": "Book Updated Successfully", "book": book}
+        return {
+            "message": "Book Updated Successfully",
+            "book": book,
+            "storage": "supabase" if pdf_storage.is_supabase_configured() else "database",
+        }
     except HTTPException:
         db.rollback()
         raise
@@ -1017,10 +1048,18 @@ async def update_book(
 
 
 @app.delete("/api/admin/delete-book/{book_id}")
-def delete_book(book_id: int, request: Request, admin_email: str = None, db: Session = Depends(get_db)):
+def delete_book(
+    book_id: int,
+    request: Request,
+    admin_email: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
     verify_admin(request)
     book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
-    if book:
+    if not book:
+        return {"error": "Not found"}
+
+    try:
         pdf_storage.delete_pdf_from_db(db, f"book:{book.id}")
         if getattr(book, "file_path", None) and "/static/uploads/" in book.file_path:
             safe_remove_file(os.path.join(BOOKS_PDF_DIR, os.path.basename(book.file_path)))
@@ -1029,7 +1068,9 @@ def delete_book(book_id: int, request: Request, admin_email: str = None, db: Ses
         db.delete(book)
         db.commit()
         return {"message": "Book deleted successfully"}
-    return {"error": "Not found"}
+    except Exception as e:
+        db.rollback()
+        return {"error": f"Delete error: {str(e)}"}
 
 
 # ==========================================
