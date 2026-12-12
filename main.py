@@ -8,6 +8,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
 from dotenv import load_dotenv
+from sqlalchemy import text
 from datetime import datetime, timedelta
 from urllib.parse import urlencode, urlparse
 from typing import Optional, Dict, List
@@ -61,6 +62,14 @@ class PyqFile(models.Base):
 
 
 models.Base.metadata.create_all(bind=engine)
+
+try:
+    with engine.begin() as conn:
+        tbl = models.BookFile.__tablename__
+        conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS author VARCHAR DEFAULT ''"))
+        conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS description TEXT DEFAULT ''"))
+except Exception as e:
+    print("BookFile column sync warning:", e)
 
 try:
     with engine.begin() as conn:
@@ -952,6 +961,8 @@ async def admin_upload_book(
         new_book = models.BookFile(
             title=title.strip(),
             category=category.strip(),
+            author=(author or "").strip(),              # 👈 YE ADD KARO (2)
+            description=(description or "").strip(),
             thumbnail_path=final_thumb_path,
             file_path="pending",
             file_size=pdf_storage.format_size_mb(len(pdf_bytes)),
@@ -1013,6 +1024,10 @@ async def update_book(
             book.title = title.strip()
         if category and category.strip():
             book.category = category.strip()
+        if author is not None:                  # 👈 YE ADD KARO (2) (small 'if')
+            book.author = author.strip()
+        if description is not None:             # 👈 YE ADD KARO (2)
+            book.description = description.strip()
 
         if thumbnail and thumbnail.filename:
             old_thumb = getattr(book, "thumbnail_path", None)

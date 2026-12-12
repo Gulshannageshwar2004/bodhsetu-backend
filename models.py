@@ -39,7 +39,7 @@ class NoteFile(Base):
     category = Column(String)    # जैसे: "Computer Science"
     file_path = Column(String)   # सर्वर पर PDF कहाँ सेव है
     file_size = Column(String)
-    price = Column(Integer, default=49)
+    price = Column(Integer, default=19)
     uploaded_by = Column(String, default="Admin")
 
 
@@ -53,9 +53,10 @@ class BookFile(Base):
     thumbnail_path = Column(String) # बुक का कवर इमेज
     file_path = Column(String)      # बुक की PDF
     file_size = Column(String)
-    price = Column(Integer, default=99) 
+    price = Column(Integer, default=19) 
     uploaded_by = Column(String, default="Admin")
-
+    author = Column(String, default="", nullable=True)
+    description = Column(Text, default="", nullable=True)
 
 # For free notes and premium notes
 

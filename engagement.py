@@ -877,10 +877,10 @@ def get_book_detail(book_id: int, db: Session = Depends(get_db)):
 
     # Related books (same category first, then other books)
     other_books = (
-        db.query(models.Book)
-        .filter(models.Book.id != book_id)
-        .order_by(models.Book.id.desc())
-        .all()
+            db.query(models.BookFile)
+            .filter(models.BookFile.id != book_id)
+            .order_by(models.BookFile.id.desc())
+            .all()
     )
     same_cat = [
         b for b in other_books
@@ -899,10 +899,11 @@ def get_book_detail(book_id: int, db: Session = Depends(get_db)):
             "category": category,
             "thumbnail_path": getattr(book, "thumbnail_path", None) or "",
             "file_size": getattr(book, "file_size", None) or "PDF",
-            "author": author,
+            "author": (getattr(book, "author", "") or "").strip() or author,
             "language": language,
-            "description": description,
+            "description": (getattr(book, "description", "") or "").strip() or description,
             "price": 0,
+            
         },
         "ratings": {
             "average": avg_rating,
@@ -947,7 +948,7 @@ def submit_book_review(
     if not user:
         raise HTTPException(status_code=401, detail="Registered student login required")
 
-    book = db.query(models.Book).filter(models.Book.id == book_id).first()
+    book = db.query(models.Book).filter(models.BookFile).filter(models.BookFile.id == book_id).first()
     if not book:
         raise HTTPException(status_code=404, detail="Book not found")
 
@@ -1041,6 +1042,7 @@ def get_admin_book_reviews(
             "comment": r.comment or "",
             "is_premium": bool(r.is_premium),
             "date": _format_ist_date(r.updated_at or r.created_at),
+            
         }
         for r in rows
     ]
