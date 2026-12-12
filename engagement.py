@@ -1021,22 +1021,7 @@ def update_book_meta(
     return {"message": "Book details updated ✅"}
 
 
-@router.delete("/api/admin/book-reviews/{review_id}")
-def delete_book_review(
-    review_id: int,
-    admin_email: str = Query(default=""),
-    db: Session = Depends(get_db),
-):
-    if admin_email and not _is_admin_email(admin_email, db):
-        raise HTTPException(status_code=403, detail="Admin access required")
-    row = db.query(BookReview).filter(BookReview.id == review_id).first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Review not found")
-    db.delete(row)
-    db.commit()
-    return {"message": "Book review deleted"}
-
-    @router.get("/api/admin/book-reviews")
+@router.get("/api/admin/book-reviews")
 def get_admin_book_reviews(
     admin_email: str = Query(default=""),
     db: Session = Depends(get_db),
@@ -1044,7 +1029,7 @@ def get_admin_book_reviews(
     if admin_email and not _is_admin_email(admin_email, db):
         raise HTTPException(status_code=403, detail="Admin access required")
     rows = db.query(BookReview).order_by(BookReview.updated_at.desc()).all()
-    books_map = {b.id: b.title for b in db.query(models.Book).all()}
+    books_map = {b.id: b.title for b in db.query(models.BookFile).all()}
     return [
         {
             "id": r.id,
