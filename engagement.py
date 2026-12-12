@@ -1035,3 +1035,27 @@ def delete_book_review(
     db.delete(row)
     db.commit()
     return {"message": "Book review deleted"}
+
+    @router.get("/api/admin/book-reviews")
+def get_admin_book_reviews(
+    admin_email: str = Query(default=""),
+    db: Session = Depends(get_db),
+):
+    if admin_email and not _is_admin_email(admin_email, db):
+        raise HTTPException(status_code=403, detail="Admin access required")
+    rows = db.query(BookReview).order_by(BookReview.updated_at.desc()).all()
+    books_map = {b.id: b.title for b in db.query(models.Book).all()}
+    return [
+        {
+            "id": r.id,
+            "book_id": r.book_id,
+            "book_title": books_map.get(r.book_id, f"Book #{r.book_id}"),
+            "user_email": r.user_email,
+            "user_name": r.user_name or "Student",
+            "rating": int(r.rating or 0),
+            "comment": r.comment or "",
+            "is_premium": bool(r.is_premium),
+            "date": _format_ist_date(r.updated_at or r.created_at),
+        }
+        for r in rows
+    ]
