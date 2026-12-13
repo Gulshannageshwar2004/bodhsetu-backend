@@ -843,7 +843,7 @@ def _default_book_description(title: str, category: str) -> str:
 
 @router.get("/api/books/{book_id}/detail")
 def get_book_detail(book_id: int, db: Session = Depends(get_db)):
-    book = db.query(models.Book).filter(models.Book.id == book_id).first()
+    book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
     if not book:
         raise HTTPException(status_code=404, detail="Book not found")
 
@@ -938,7 +938,7 @@ def get_book_detail(book_id: int, db: Session = Depends(get_db)):
 
 @router.post("/api/books/{book_id}/reviews")
 def submit_book_review(
-    book_id: int, payload: BookReviewPayload, db: Session = Depends(get_db)
+    book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
 ):
     email = (payload.email or "").strip().lower()
     if not email:
