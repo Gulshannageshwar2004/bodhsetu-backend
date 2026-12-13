@@ -502,15 +502,23 @@ def _build_live_summary(user, clean_email: str, db: Session):
             free_notes_used += 1
 
     my_review = db.query(UserReview).filter(UserReview.user_email == clean_email).first()
-    reviews_count = max(int(getattr(user, "reviews", 0) or 0), 1 if my_review else 0)
+    book_reviews_count = (
+        db.query(BookReview).filter(BookReview.user_email == clean_email).count()
+    )
+    website_review_count = 1 if my_review else 0
+    total_actual_reviews = website_review_count + book_reviews_count
+    reviews_count = max(int(getattr(user, "reviews", 0) or 0), total_actual_reviews)
 
     total_downloads = int(getattr(user, "downloads", 0) or 0)
     if total_downloads == 0 and len(purchased_items) > 0:
         total_downloads = len(purchased_items)
 
-    points = int(getattr(user, "points", 0) or 0)
-    if points == 0:
-        points = (total_downloads * 10) + (reviews_count * 20)
+    calc_points = (
+        (total_downloads * 10)
+        + (website_review_count * 20)
+        + (book_reviews_count * 10)
+    )
+    points = max(int(getattr(user, "points", 0) or 0), calc_points)
 
     last_payment_amount = 499 if is_prem else 0
     try:
@@ -989,8 +997,11 @@ def submit_book_review(
                 updated_at=now_ist,
             )
         )
+        if hasattr(user, "reviews"):
+            user.reviews = int(getattr(user, "reviews", 0) or 0) + 1
         if hasattr(user, "points"):
             user.points = int(getattr(user, "points", 0) or 0) + 10
+        
 
     db.commit()
     return {
