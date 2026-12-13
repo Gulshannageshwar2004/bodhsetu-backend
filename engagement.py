@@ -781,7 +781,8 @@ def log_user_activity(payload: ActivityLogPayload, db: Session = Depends(get_db)
     db.commit()
     return {"ok": True}
 
-    # ==================== BOOK DETAIL PAGE & BOOK-SPECIFIC REVIEWS ====================
+
+# ==================== BOOK DETAIL PAGE & BOOK-SPECIFIC REVIEWS ====================
 
 class BookMeta(models.Base):
     __tablename__ = "book_meta"
@@ -877,10 +878,10 @@ def get_book_detail(book_id: int, db: Session = Depends(get_db)):
 
     # Related books (same category first, then other books)
     other_books = (
-            db.query(models.BookFile)
-            .filter(models.BookFile.id != book_id)
-            .order_by(models.BookFile.id.desc())
-            .all()
+        db.query(models.BookFile)
+        .filter(models.BookFile.id != book_id)
+        .order_by(models.BookFile.id.desc())
+        .all()
     )
     same_cat = [
         b for b in other_books
@@ -903,7 +904,6 @@ def get_book_detail(book_id: int, db: Session = Depends(get_db)):
             "language": language,
             "description": (getattr(book, "description", "") or "").strip() or description,
             "price": 0,
-            
         },
         "ratings": {
             "average": avg_rating,
@@ -938,7 +938,9 @@ def get_book_detail(book_id: int, db: Session = Depends(get_db)):
 
 @router.post("/api/books/{book_id}/reviews")
 def submit_book_review(
-    book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
+    book_id: int,
+    payload: BookReviewPayload,
+    db: Session = Depends(get_db),
 ):
     email = (payload.email or "").strip().lower()
     if not email:
@@ -948,7 +950,7 @@ def submit_book_review(
     if not user:
         raise HTTPException(status_code=401, detail="Registered student login required")
 
-    book = db.query(models.Book).filter(models.BookFile).filter(models.BookFile.id == book_id).first()
+    book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
     if not book:
         raise HTTPException(status_code=404, detail="Book not found")
 
@@ -1002,7 +1004,7 @@ def submit_book_review(
 def update_book_meta(
     book_id: int, payload: BookMetaPayload, db: Session = Depends(get_db)
 ):
-    book = db.query(models.Book).filter(models.Book.id == book_id).first()
+    book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
     if not book:
         raise HTTPException(status_code=404, detail="Book not found")
 
@@ -1012,11 +1014,17 @@ def update_book_meta(
         db.add(meta)
 
     if payload.author is not None:
-        meta.author = payload.author.strip()[:160]
+        clean_author = payload.author.strip()[:160]
+        meta.author = clean_author
+        if hasattr(book, "author"):
+            book.author = clean_author
     if payload.language is not None:
         meta.language = payload.language.strip()[:60]
     if payload.description is not None:
-        meta.description = payload.description.strip()[:2000]
+        clean_desc = payload.description.strip()[:2000]
+        meta.description = clean_desc
+        if hasattr(book, "description"):
+            book.description = clean_desc
     meta.updated_at = _now_ist()
     db.commit()
     return {"message": "Book details updated ✅"}
@@ -1042,7 +1050,6 @@ def get_admin_book_reviews(
             "comment": r.comment or "",
             "is_premium": bool(r.is_premium),
             "date": _format_ist_date(r.updated_at or r.created_at),
-            
         }
         for r in rows
     ]
