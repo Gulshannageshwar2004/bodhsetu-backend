@@ -831,6 +831,7 @@ async def admin_upload_note(
     title: str = Form(...),
     subject: str = Form(...),
     category: str = Form(...),
+    
     price: int = Form(...),
     admin_email: Optional[str] = Form(None),
     file: UploadFile = File(...),
@@ -945,6 +946,8 @@ async def admin_upload_book(
     request: Request,
     title: str = Form(...),
     category: str = Form(...),
+    author: Optional[str] = Form(""),
+    description: Optional[str] = Form(""),
     price: int = Form(0),
     admin_email: Optional[str] = Form(None),
     thumbnail_url: Optional[str] = Form(None),
