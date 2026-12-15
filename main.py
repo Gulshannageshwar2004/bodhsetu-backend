@@ -291,7 +291,8 @@ def verify_admin(request: Request) -> str:
         raise HTTPException(status_code=403, detail="Unauthorized: Dedicated Admin login required")
     return verified_admin_email
 
-    def hash_member_password(password: str) -> str:
+
+def hash_member_password(password: str) -> str:
     salt = secrets.token_hex(16)
     dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
     return f"{salt}${dk.hex()}"
@@ -358,7 +359,6 @@ def verify_pyq_staff(request: Request, db: Session) -> dict:
     if not member:
         raise HTTPException(status_code=403, detail="Account disabled or removed by Admin.")
     return {"email": member.email, "role": member.role, "name": member.name}
-
 
 def get_user_by_email(db: Session, email: Optional[str]):
     if not email:
