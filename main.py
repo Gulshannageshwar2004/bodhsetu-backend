@@ -71,6 +71,23 @@ class TeamMember(models.Base):
     password_hash = Column(String, nullable=False)
     role = Column(String, default="pyq_uploader", nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
+    last_login_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class TeamInvite(models.Base):
+    __tablename__ = "team_invites"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    token_hash = Column(String, unique=True, index=True, nullable=False)
+    label = Column(String, default="")
+    invited_email = Column(String, default="")
+    role = Column(String, default="pyq_uploader", nullable=False)
+    is_used = Column(Boolean, default=False, nullable=False)
+    is_revoked = Column(Boolean, default=False, nullable=False)
+    used_by_email = Column(String, default="")
+    expires_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -96,6 +113,7 @@ try:
         conn.execute(text(f"ALTER TABLE {models.Note.__tablename__} ADD COLUMN IF NOT EXISTS price INTEGER DEFAULT 0;"))
         conn.execute(text(f"ALTER TABLE {models.Note.__tablename__} ADD COLUMN IF NOT EXISTS thumbnail_path TEXT;"))
         conn.execute(text("ALTER TABLE pyq_files ADD COLUMN IF NOT EXISTS uploaded_by VARCHAR DEFAULT '';"))
+        conn.execute(text("ALTER TABLE team_members ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMP;"))
 except Exception as e:
     print("DB Column Sync Warning:", e)
 
@@ -1909,6 +1927,8 @@ def admin_password_login(data: AdminLoginRequest, request: Request, db: Session 
         if not member.is_active:
             raise HTTPException(status_code=403, detail="Aapka account Admin ne block/disable kar diya hai.")
         clear_admin_login_attempts(client_ip)
+        member.last_login_at = datetime.utcnow()
+        db.commit()
         token = create_member_token(member.email, role=member.role)
         return {
             "authenticated": True,
@@ -2009,6 +2029,199 @@ def toggle_team_member(member_id: int, request: Request, db: Session = Depends(g
 
 
 @app.delete("/api/admin/members/{member_id}")
+class CreateInviteRequest(BaseModel):
+    label: Optional[str] = ""
+    email: Optional[str] = ""
+    expires_hours: int = 48
+
+
+class AcceptInviteRequest(BaseModel):
+    token: str
+    name: str
+    email: str
+    password: str
+
+
+def _hash_invite_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+
+
+@app.post("/api/admin/invites")
+def create_team_invite(data: CreateInviteRequest, request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    label_clean = (data.label or "").strip()[:80]
+    email_clean = (data.email or "").strip().lower()
+    hours = max(1, min(int(data.expires_hours or 48), 168))
+
+    if email_clean:
+        if "@" not in email_clean or "." not in email_clean.split("@")[-1]:
+            raise HTTPException(status_code=400, detail="Valid email address dalein ya field khali chhod dein.")
+        if email_clean == ADMIN_EMAIL:
+            raise HTTPException(status_code=400, detail="Main Admin email ko invite nahi kar sakte.")
+        existing_member = db.query(TeamMember).filter(func.lower(TeamMember.email) == email_clean).first()
+        if existing_member:
+            raise HTTPException(status_code=400, detail="Ye email pehle se Team Member hai.")
+
+    raw_token = secrets.token_urlsafe(32)
+    expires_at = datetime.utcnow() + timedelta(hours=hours)
+
+    invite = TeamInvite(
+        token_hash=_hash_invite_token(raw_token),
+        label=label_clean or email_clean or "PYQ Uploader Invite",
+        invited_email=email_clean,
+        role="pyq_uploader",
+        is_used=False,
+        is_revoked=False,
+        expires_at=expires_at,
+    )
+    db.add(invite)
+    db.commit()
+    db.refresh(invite)
+
+    invite_url = f"{FRONTEND_URL}/admin/invite?token={raw_token}"
+    ist_exp = (expires_at + timedelta(hours=5, minutes=30)).strftime("%d %b %Y, %I:%M %p")
+    return {
+        "id": invite.id,
+        "invite_url": invite_url,
+        "label": invite.label,
+        "invited_email": invite.invited_email,
+        "expires_at": ist_exp,
+    }
+
+
+@app.get("/api/admin/invites")
+def list_team_invites(request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    now_utc = datetime.utcnow()
+    invites = db.query(TeamInvite).order_by(TeamInvite.id.desc()).limit(30).all()
+    out = []
+    for inv in invites:
+        if inv.is_used:
+            status = "used"
+        elif inv.is_revoked:
+            status = "revoked"
+        elif inv.expires_at and inv.expires_at < now_utc:
+            status = "expired"
+        else:
+            status = "pending"
+        out.append({
+            "id": inv.id,
+            "label": inv.label or "PYQ Invite",
+            "invited_email": inv.invited_email or "",
+            "used_by_email": inv.used_by_email or "",
+            "status": status,
+            "created_at": (
+                (inv.created_at + timedelta(hours=5, minutes=30)).strftime("%d %b, %I:%M %p")
+                if inv.created_at
+                else ""
+            ),
+            "expires_at": (
+                (inv.expires_at + timedelta(hours=5, minutes=30)).strftime("%d %b, %I:%M %p")
+                if inv.expires_at
+                else ""
+            ),
+        })
+    return out
+
+
+@app.delete("/api/admin/invites/{invite_id}")
+def revoke_team_invite(invite_id: int, request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    inv = db.query(TeamInvite).filter(TeamInvite.id == invite_id).first()
+    if not inv:
+        raise HTTPException(status_code=404, detail="Invite not found")
+    db.delete(inv)
+    db.commit()
+    return {"message": "Invite link revoked"}
+
+
+@app.get("/api/admin/invite/verify")
+def verify_team_invite(token: str, db: Session = Depends(get_db)):
+    if not token or len(token.strip()) < 16:
+        return {"valid": False, "detail": "Invalid invite link."}
+    inv = db.query(TeamInvite).filter(TeamInvite.token_hash == _hash_invite_token(token)).first()
+    if not inv or inv.is_revoked:
+        return {"valid": False, "detail": "Ye invite link invalid hai ya Admin ne cancel kar diya hai."}
+    if inv.is_used:
+        return {"valid": False, "detail": "Ye invite link pehle hi use ho chuka hai."}
+    if inv.expires_at and inv.expires_at < datetime.utcnow():
+        return {"valid": False, "detail": "Ye invite link expire ho chuka hai. Admin se naya link maangein."}
+    return {
+        "valid": True,
+        "label": inv.label or "",
+        "invited_email": inv.invited_email or "",
+        "role": inv.role,
+        "expires_at": (inv.expires_at + timedelta(hours=5, minutes=30)).strftime("%d %b %Y, %I:%M %p"),
+    }
+
+
+@app.post("/api/admin/invite/accept")
+def accept_team_invite(data: AcceptInviteRequest, request: Request, db: Session = Depends(get_db)):
+    client_ip = get_client_ip(request)
+    check_admin_rate_limit(client_ip)
+
+    raw_token = (data.token or "").strip()
+    if len(raw_token) < 16:
+        record_failed_admin_login(client_ip)
+        raise HTTPException(status_code=400, detail="Invalid invite link.")
+
+    inv = db.query(TeamInvite).filter(TeamInvite.token_hash == _hash_invite_token(raw_token)).first()
+    if not inv or inv.is_revoked:
+        record_failed_admin_login(client_ip)
+        raise HTTPException(status_code=400, detail="Ye invite link invalid ya cancel ho chuka hai.")
+    if inv.is_used:
+        raise HTTPException(status_code=400, detail="Ye invite link pehle hi use ho chuka hai.")
+    if inv.expires_at and inv.expires_at < datetime.utcnow():
+        raise HTTPException(status_code=400, detail="Ye invite link expire ho chuka hai.")
+
+    name_clean = (data.name or "").strip()[:80]
+    email_clean = (data.email or "").strip().lower()
+    pass_clean = (data.password or "").strip()
+
+    if len(name_clean) < 2:
+        raise HTTPException(status_code=400, detail="Apna poora naam dalein.")
+    if "@" not in email_clean or "." not in email_clean.split("@")[-1]:
+        raise HTTPException(status_code=400, detail="Valid Gmail / Email address dalein.")
+    if email_clean == ADMIN_EMAIL:
+        raise HTTPException(status_code=400, detail="Ye email allowed nahi hai.")
+    if inv.invited_email and email_clean != inv.invited_email.strip().lower():
+        raise HTTPException(
+            status_code=400,
+            detail=f"Ye invite sirf {inv.invited_email} ke liye valid hai.",
+        )
+    if len(pass_clean) < 6 or len(pass_clean) > 128:
+        raise HTTPException(status_code=400, detail="Password kam se kam 6 characters ka hona chahiye.")
+
+    existing = db.query(TeamMember).filter(func.lower(TeamMember.email) == email_clean).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="Ye email pehle se registered hai. Seedha /admin par login karein.")
+
+    now_utc = datetime.utcnow()
+    member = TeamMember(
+        name=name_clean,
+        email=email_clean,
+        password_hash=hash_member_password(pass_clean),
+        role="pyq_uploader",
+        is_active=True,
+        last_login_at=now_utc,
+    )
+    inv.is_used = True
+    inv.used_by_email = email_clean
+
+    db.add(member)
+    db.commit()
+    db.refresh(member)
+    clear_admin_login_attempts(client_ip)
+
+    token = create_member_token(member.email, role=member.role)
+    return {
+        "authenticated": True,
+        "email": member.email,
+        "role": member.role,
+        "name": member.name,
+        "token": token,
+        "message": "Account activated! Redirecting to PYQ Uploader Console...",
+    }
 def delete_team_member(member_id: int, request: Request, db: Session = Depends(get_db)):
     verify_admin(request)
     member = db.query(TeamMember).filter(TeamMember.id == member_id).first()
