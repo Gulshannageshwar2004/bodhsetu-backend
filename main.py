@@ -1019,13 +1019,13 @@ async def update_book(
     request: Request,
     title: Optional[str] = Form(None),
     category: Optional[str] = Form(None),
+    author: Optional[str] = Form(None),
+    description: Optional[str] = Form(None),
     admin_email: Optional[str] = Form(None),
     thumbnail_url: Optional[str] = Form(None),
     thumbnail: Optional[UploadFile] = File(None),
     file: Optional[UploadFile] = File(None),
-    db: Session = Depends(get_db)
-    author: Optional[str] = Form(None),
-    description: Optional[str] = Form(None),
+    db: Session = Depends(get_db),
 ):
     verify_admin(request)
     book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
