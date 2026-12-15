@@ -3,7 +3,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse, FileResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import text, func, Column, Integer, String, or_, literal
+
+from sqlalchemy import text, func, Column, Integer, String, Boolean, DateTime, or_, literal
 from sqlalchemy.orm.attributes import flag_modified
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
@@ -21,7 +22,7 @@ import re
 import uuid
 import razorpay
 from pydantic import BaseModel
-import hmac, hashlib, base64, json, time
+import hmac, hashlib, base64, json, time, secret
 
 import models
 from database import engine, get_db
@@ -61,6 +62,22 @@ class PyqFile(models.Base):
     file_size = Column(String, default="PDF")
 
 
+uploaded_by = Column(String, default="")
+
+
+class TeamMember(models.Base):
+    __tablename__ = "team_members"
+    __table_args__ = {"extend_existing": True}
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False)
+    email = Column(String, unique=True, index=True, nullable=False)
+    password_hash = Column(String, nullable=False)
+    role = Column(String, default="pyq_uploader", nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 models.Base.metadata.create_all(bind=engine)
 
 try:
@@ -82,6 +99,7 @@ try:
         conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS purchased_items JSON DEFAULT '[]'::json;"))
         conn.execute(text(f"ALTER TABLE {models.Note.__tablename__} ADD COLUMN IF NOT EXISTS price INTEGER DEFAULT 0;"))
         conn.execute(text(f"ALTER TABLE {models.Note.__tablename__} ADD COLUMN IF NOT EXISTS thumbnail_path TEXT;"))
+        conn.execute(text("ALTER TABLE pyq_files ADD COLUMN IF NOT EXISTS uploaded_by VARCHAR DEFAULT '';"))
 except Exception as e:
     print("DB Column Sync Warning:", e)
 
@@ -273,6 +291,74 @@ def verify_admin(request: Request) -> str:
         raise HTTPException(status_code=403, detail="Unauthorized: Dedicated Admin login required")
     return verified_admin_email
 
+    def hash_member_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+    return f"{salt}${dk.hex()}"
+
+
+def verify_member_password(password: str, stored_hash: str) -> bool:
+    if not stored_hash or "$" not in stored_hash:
+        return False
+    try:
+        salt, expected_hex = stored_hash.split("$", 1)
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
+        return hmac.compare_digest(dk.hex(), expected_hex)
+    except Exception:
+        return False
+
+
+def create_member_token(email: str, role: str = "pyq_uploader") -> str:
+    payload = {
+        "email": email.strip().lower(),
+        "role": role,
+        "exp": int(time.time()) + (60 * 60 * 24 * 7),  # 7 days valid
+    }
+    payload_b64 = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+    signature = hmac.new(AUTH_SECRET.encode(), payload_b64.encode(), hashlib.sha256).hexdigest()
+    return f"{payload_b64}.{signature}"
+
+
+def decode_staff_token(token: Optional[str]) -> Optional[dict]:
+    if not token or "." not in token:
+        return None
+    try:
+        payload_b64, signature = token.split(".", 1)
+        expected_sig = hmac.new(AUTH_SECRET.encode(), payload_b64.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_sig, signature):
+            return None
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode()).decode())
+        if payload.get("exp", 0) < int(time.time()):
+            return None
+        role = payload.get("role")
+        email = (payload.get("email") or "").strip().lower()
+        if role == "admin" and email == ADMIN_EMAIL:
+            return {"email": email, "role": "admin", "name": "Admin"}
+        if role == "pyq_uploader" and email:
+            return {"email": email, "role": "pyq_uploader"}
+        return None
+    except Exception:
+        return None
+
+
+def verify_pyq_staff(request: Request, db: Session) -> dict:
+    """Allows Main Admin OR an Active PYQ Member (instant kill-switch via DB check)."""
+    auth_header = request.headers.get("authorization", "")
+    token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else None
+    staff = decode_staff_token(token)
+    if not staff:
+        raise HTTPException(status_code=403, detail="Unauthorized: Staff login required")
+    if staff["role"] == "admin":
+        return staff
+
+    member = db.query(TeamMember).filter(
+        func.lower(TeamMember.email) == staff["email"],
+        TeamMember.is_active == True,
+    ).first()
+    if not member:
+        raise HTTPException(status_code=403, detail="Account disabled or removed by Admin.")
+    return {"email": member.email, "role": member.role, "name": member.name}
+
 
 def get_user_by_email(db: Session, email: Optional[str]):
     if not email:
@@ -336,6 +422,7 @@ def serialize_pyq(p: PyqFile) -> dict:
         "file_path": p.file_path,
         "file_size": p.file_size or "PDF",
         "price": 0,  # PYQs are always 100% Free
+        "uploaded_by": getattr(p, "uploaded_by", "") or "Admin",
     }
 
 
@@ -788,7 +875,7 @@ async def record_download(data: DownloadRequest, db: Session = Depends(get_db)):
 
 @app.post("/api/user/upgrade-premium/")
 def upgrade_user_premium(request: Request, email: str = None, db: Session = Depends(get_db)):
-    verify_admin(request)
+    verify_pyq_staff(request)
     if not email:
         return {"error": "Email required"}
     user = get_user_by_email(db, email)
@@ -1682,6 +1769,7 @@ async def admin_upload_pyq(
             subject_code=(subject_code or "").strip().upper(),
             file_path="pending",
             file_size=pdf_storage.format_size_mb(len(pdf_bytes)),
+            uploaded_by=staff["email"],
         )
         db.add(new_pyq)
         db.flush()
@@ -1717,6 +1805,9 @@ async def admin_update_pyq(
     pyq = db.query(PyqFile).filter(PyqFile.id == pyq_id).first()
     if not pyq:
         return {"error": "PYQ not found"}
+
+        if staff["role"] != "admin" and (getattr(pyq, "uploaded_by", "") or "").lower() != staff["email"].lower():
+            raise HTTPException(status_code=403, detail="Aap sirf apne upload kiye hue PYQ edit kar sakte hain.")
 
     try:
         if title and title.strip():
@@ -1778,37 +1869,137 @@ class AdminTogglePremiumRequest(BaseModel):
     make_premium: bool
 
 
+class AddMemberRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+
+
 @app.post("/api/admin/login")
-def admin_password_login(data: AdminLoginRequest, request: Request):
+def admin_password_login(data: AdminLoginRequest, request: Request, db: Session = Depends(get_db)):
     client_ip = get_client_ip(request)
     check_admin_rate_limit(client_ip)
 
+    email_clean = data.email.strip().lower()
+    pass_clean = data.password.strip()
+
+    # 1. Main Admin Login
     admin_pass = os.getenv("ADMIN_PASSWORD", "").strip()
-    if not admin_pass:
-        raise HTTPException(
-            status_code=503,
-            detail="ADMIN_PASSWORD Render Environment mein set nahi hai."
-        )
+    if admin_pass and hmac.compare_digest(email_clean, ADMIN_EMAIL) and hmac.compare_digest(pass_clean, admin_pass):
+        clear_admin_login_attempts(client_ip)
+        token = create_admin_token(ADMIN_EMAIL)
+        return {"authenticated": True, "email": ADMIN_EMAIL, "role": "admin", "name": "Admin", "token": token}
 
-    email_ok = hmac.compare_digest(data.email.strip().lower(), ADMIN_EMAIL)
-    pass_ok = hmac.compare_digest(data.password.strip(), admin_pass)
-    if not (email_ok and pass_ok):
-        record_failed_admin_login(client_ip)
-        raise HTTPException(status_code=401, detail="Galat Admin Email ya Password!")
+    # 2. PYQ Team Member Login
+    member = db.query(TeamMember).filter(func.lower(TeamMember.email) == email_clean).first()
+    if member and verify_member_password(pass_clean, member.password_hash):
+        if not member.is_active:
+            raise HTTPException(status_code=403, detail="Aapka account Admin ne block/disable kar diya hai.")
+        clear_admin_login_attempts(client_ip)
+        token = create_member_token(member.email, role=member.role)
+        return {
+            "authenticated": True,
+            "email": member.email,
+            "role": member.role,
+            "name": member.name,
+            "token": token,
+        }
 
-    clear_admin_login_attempts(client_ip)
-    token = create_admin_token(ADMIN_EMAIL)
-    return {"authenticated": True, "email": ADMIN_EMAIL, "token": token}
+    record_failed_admin_login(client_ip)
+    raise HTTPException(status_code=401, detail="Galat Email ya Password!")
 
 
 @app.get("/api/admin/me")
-def get_admin_session(request: Request):
+def get_admin_session(request: Request, db: Session = Depends(get_db)):
     auth_header = request.headers.get("authorization", "")
     token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else None
-    email = verify_admin_token(token)
-    if not email:
-        return {"authenticated": False, "email": None}
-    return {"authenticated": True, "email": email}
+    staff = decode_staff_token(token)
+    if not staff:
+        return {"authenticated": False, "email": None, "role": None}
+    if staff["role"] == "admin":
+        return {"authenticated": True, "email": staff["email"], "role": "admin", "name": "Admin"}
+
+    member = db.query(TeamMember).filter(
+        func.lower(TeamMember.email) == staff["email"],
+        TeamMember.is_active == True,
+    ).first()
+    if not member:
+        return {"authenticated": False, "email": None, "role": None}
+    return {"authenticated": True, "email": member.email, "role": member.role, "name": member.name}
+
+
+@app.get("/api/admin/members")
+def list_team_members(request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    members = db.query(TeamMember).order_by(TeamMember.id.desc()).all()
+    pyq_counts = dict(
+        db.query(func.lower(PyqFile.uploaded_by), func.count(PyqFile.id))
+        .group_by(func.lower(PyqFile.uploaded_by))
+        .all()
+    )
+    return [
+        {
+            "id": m.id,
+            "name": m.name,
+            "email": m.email,
+            "role": m.role,
+            "is_active": bool(m.is_active),
+            "pyq_count": pyq_counts.get(m.email.lower(), 0),
+            "created_at": m.created_at.strftime("%d %b %Y") if m.created_at else "",
+        }
+        for m in members
+    ]
+
+
+@app.post("/api/admin/members")
+def add_team_member(data: AddMemberRequest, request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    name_clean = data.name.strip()
+    email_clean = data.email.strip().lower()
+    pass_clean = data.password.strip()
+
+    if not name_clean or not email_clean or len(pass_clean) < 6:
+        raise HTTPException(status_code=400, detail="Name, valid Email, aur kam se kam 6-character Password chahiye.")
+    if email_clean == ADMIN_EMAIL:
+        raise HTTPException(status_code=400, detail="Main Admin email ko member nahi bana sakte.")
+
+    existing = db.query(TeamMember).filter(func.lower(TeamMember.email) == email_clean).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="Ye email pehle se member list mein hai.")
+
+    member = TeamMember(
+        name=name_clean,
+        email=email_clean,
+        password_hash=hash_member_password(pass_clean),
+        role="pyq_uploader",
+        is_active=True,
+    )
+    db.add(member)
+    db.commit()
+    db.refresh(member)
+    return {"message": f"{member.name} added as PYQ Uploader!", "id": member.id}
+
+
+@app.post("/api/admin/members/{member_id}/toggle")
+def toggle_team_member(member_id: int, request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    member = db.query(TeamMember).filter(TeamMember.id == member_id).first()
+    if not member:
+        raise HTTPException(status_code=404, detail="Member not found")
+    member.is_active = not bool(member.is_active)
+    db.commit()
+    return {"message": "Member status updated", "is_active": member.is_active}
+
+
+@app.delete("/api/admin/members/{member_id}")
+def delete_team_member(member_id: int, request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    member = db.query(TeamMember).filter(TeamMember.id == member_id).first()
+    if not member:
+        raise HTTPException(status_code=404, detail="Member not found")
+    db.delete(member)
+    db.commit()
+    return {"message": "Member removed permanently"}
 
 
 @app.get("/api/admin/overview")
