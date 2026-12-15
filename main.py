@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse, FileResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import text, func, Column, Integer, String
+from sqlalchemy import text, func, Column, Integer, String, or_, literal
 from sqlalchemy.orm.attributes import flag_modified
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
@@ -86,10 +86,13 @@ except Exception as e:
     print("DB Column Sync Warning:", e)
 
 # Ensure thumbnail & profile image columns can store permanent Base64 images on PostgreSQL
+# Ensure thumbnail & profile image columns can store permanent Base64 images on PostgreSQL
 for tbl, col in [
     (models.BookFile.__tablename__, "thumbnail_path"),
     (models.Note.__tablename__, "thumbnail_path"),
     (models.User.__tablename__, "profile_image"),
+    (models.Note.__tablename__, "branch"),
+    (PyqFile.__tablename__, "branch"),
 ]:
     try:
         with engine.begin() as conn:
@@ -1021,6 +1024,8 @@ async def update_book(
     thumbnail: Optional[UploadFile] = File(None),
     file: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db)
+    author: Optional[str] = Form(None),
+    description: Optional[str] = Form(None),
 ):
     verify_admin(request)
     book = db.query(models.BookFile).filter(models.BookFile.id == book_id).first()
@@ -1263,6 +1268,84 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
         db.rollback()
         return {"error": str(e)}
 
+ALL_BRANCH_TOKENS = {"all", "all-branches", "all_branches", "common", "1st-year", "first-year"}
+CANONICAL_BRANCH_SLUGS = ["cse", "cse-aiml", "cse-ds", "it", "ece", "me", "ce", "ee"]
+
+
+def normalize_branch_value(
+    branch: Optional[str] = None,
+    branches: Optional[List[str]] = None,
+    uppercase: bool = False,
+) -> str:
+    """Single branch, CSV, repeated FormData list, ya 'all' ko clean canonical format mein convert karta hai."""
+    raw_items: List[str] = []
+    if branches:
+        raw_items.extend(branches)
+    if not raw_items and branch:
+        raw_items.append(branch)
+
+    tokens: List[str] = []
+    seen = set()
+    for item in raw_items:
+        if not item:
+            continue
+        for part in str(item).split(","):
+            clean_lower = part.strip().lower()
+            if not clean_lower:
+                continue
+            if clean_lower in ALL_BRANCH_TOKENS:
+                return "ALL" if uppercase else "all"
+            if clean_lower not in seen:
+                seen.add(clean_lower)
+                tokens.append(clean_lower)
+
+    if not tokens:
+        raise HTTPException(
+            status_code=422,
+            detail="Please select at least one branch or 'All Branches'.",
+        )
+
+    if set(CANONICAL_BRANCH_SLUGS).issubset(seen):
+        return "ALL" if uppercase else "all"
+
+    ordered = [b for b in CANONICAL_BRANCH_SLUGS if b in seen] + [
+        b for b in tokens if b not in CANONICAL_BRANCH_SLUGS
+    ]
+    if uppercase:
+        ordered = [b.upper() for b in ordered]
+    return ",".join(ordered)
+
+
+def apply_branch_filter(query, column, target_branch: Optional[str], db: Session):
+    """Exact token filter: 'all' aur multi-branch CSV dono match karega, zero substring leakage ke saath."""
+    cleaned = (target_branch or "").strip().lower()
+    if not cleaned or cleaned in ALL_BRANCH_TOKENS:
+        return query
+
+    try:
+        bind = db.get_bind()
+        dialect = bind.dialect.name if bind is not None else ""
+    except Exception:
+        dialect = ""
+
+    clean_csv = func.replace(func.lower(func.coalesce(column, "")), " ", "")
+
+    if dialect == "postgresql":
+        branch_arr = func.string_to_array(clean_csv, ",")
+        return query.filter(
+            or_(
+                clean_csv == "all",
+                branch_arr.op("&&")(func.string_to_array(f"{cleaned},all", ",")),
+            )
+        )
+
+    padded_col = literal(",") + clean_csv + literal(",")
+    return query.filter(
+        or_(
+            clean_csv == "all",
+            padded_col.like(f"%,{cleaned},%"),
+        )
+    )
 
 # ==========================================
 # 8. Freemium Branch Notes API (Secure Download, GET, Upload, UPDATE, DELETE)
@@ -1346,10 +1429,9 @@ def download_branch_note(
 @app.get("/api/branch-notes/{branch}/{type}")
 def get_branch_notes(branch: str, type: str, db: Session = Depends(get_db)):
     is_premium = True if type.lower() == "premium" else False
-    notes = db.query(models.Note).filter(
-        models.Note.branch == branch.lower(),
-        models.Note.is_premium == is_premium
-    ).all()
+    query = db.query(models.Note).filter(models.Note.is_premium == is_premium)
+    query = apply_branch_filter(query, models.Note.branch, branch, db)
+    notes = query.order_by(models.Note.id.desc()).all()
     return [serialize_branch_note(n) for n in notes]
 
 
@@ -1357,7 +1439,8 @@ def get_branch_notes(branch: str, type: str, db: Session = Depends(get_db)):
 async def upload_branch_note_pdf(
     request: Request,
     title: str = Form(...),
-    branch: str = Form(...),
+    branch: Optional[str] = Form(None),
+    branches: Optional[List[str]] = Form(None),
     note_type: str = Form(...),  # "free" or "premium"
     pages: int = Form(0),
     price: int = Form(0),
@@ -1368,6 +1451,7 @@ async def upload_branch_note_pdf(
 ):
     verify_admin(request)
     try:
+        normalized_branch = normalize_branch_value(branch=branch, branches=branches, uppercase=False)
         pdf_bytes = await pdf_storage.validate_and_read_pdf(file)
         is_premium = True if note_type.lower() == "premium" else False
 
@@ -1379,7 +1463,7 @@ async def upload_branch_note_pdf(
 
         note_kwargs = {
             "title": title.strip(),
-            "branch": branch.lower(),
+            "branch": normalized_branch,
             "is_premium": is_premium,
             "pages": pages,
             "file_size": pdf_storage.format_size_mb(len(pdf_bytes)),
@@ -1417,6 +1501,8 @@ async def update_branch_note(
     note_id: int,
     request: Request,
     title: Optional[str] = Form(None),
+    branch: Optional[str] = Form(None),
+    branches: Optional[List[str]] = Form(None),
     pages: Optional[str] = Form(None),
     price: Optional[str] = Form(None),
     admin_email: Optional[str] = Form(None),
@@ -1433,6 +1519,9 @@ async def update_branch_note(
     try:
         if title and title.strip():
             note.title = title.strip()
+
+        if (branch and branch.strip()) or branches:
+            note.branch = normalize_branch_value(branch=branch, branches=branches, uppercase=False)
 
         if pages is not None and str(pages).strip().isdigit():
             note.pages = int(str(pages).strip())
@@ -1479,7 +1568,6 @@ async def update_branch_note(
     except Exception as e:
         db.rollback()
         return {"error": f"Update error: {str(e)}"}
-
 
 @app.delete("/api/branch-notes/{note_id}")
 def delete_branch_note(note_id: int, request: Request, admin_email: str = None, db: Session = Depends(get_db)):
@@ -1557,7 +1645,7 @@ def get_pyqs(
     if college_id and college_id.strip():
         query = query.filter(func.lower(PyqFile.college_id) == college_id.strip().lower())
     if branch and branch.strip() and branch.strip().lower() != "all":
-        query = query.filter(func.lower(PyqFile.branch) == branch.strip().lower())
+        query = apply_branch_filter(query, PyqFile.branch, branch, db)
     if semester and semester.strip() and semester.strip().lower() not in ("all", "all sem"):
         query = query.filter(func.lower(PyqFile.semester) == semester.strip().lower())
 
@@ -1571,7 +1659,8 @@ async def admin_upload_pyq(
     title: str = Form(...),
     state_code: str = Form(...),
     college_id: str = Form(...),
-    branch: str = Form(...),
+    branch: Optional[str] = Form(None),
+    branches: Optional[List[str]] = Form(None),
     semester: str = Form(...),
     exam_year: Optional[str] = Form(""),
     subject_code: Optional[str] = Form(""),
@@ -1580,13 +1669,14 @@ async def admin_upload_pyq(
 ):
     verify_admin(request)
     try:
+        normalized_branch = normalize_branch_value(branch=branch, branches=branches, uppercase=True)
         pdf_bytes = await pdf_storage.validate_and_read_pdf(file)
 
         new_pyq = PyqFile(
             title=title.strip(),
             state_code=state_code.strip().upper(),
             college_id=college_id.strip().lower(),
-            branch=branch.strip().upper(),
+            branch=normalized_branch,
             semester=semester.strip(),
             exam_year=(exam_year or "").strip(),
             subject_code=(subject_code or "").strip().upper(),
@@ -1616,6 +1706,7 @@ async def admin_update_pyq(
     request: Request,
     title: Optional[str] = Form(None),
     branch: Optional[str] = Form(None),
+    branches: Optional[List[str]] = Form(None),
     semester: Optional[str] = Form(None),
     exam_year: Optional[str] = Form(None),
     subject_code: Optional[str] = Form(None),
@@ -1630,8 +1721,8 @@ async def admin_update_pyq(
     try:
         if title and title.strip():
             pyq.title = title.strip()
-        if branch and branch.strip():
-            pyq.branch = branch.strip().upper()
+        if (branch and branch.strip()) or branches:
+            pyq.branch = normalize_branch_value(branch=branch, branches=branches, uppercase=True)
         if semester and semester.strip():
             pyq.semester = semester.strip()
         if exam_year is not None:
