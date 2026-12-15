@@ -1,19 +1,17 @@
 from fastapi import FastAPI, Depends, File, UploadFile, Request, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse, FileResponse
+from fastapi.responses import RedirectResponse, FileResponse, Response
 from sqlalchemy.orm import Session
-
 from sqlalchemy import text, func, Column, Integer, String, Boolean, DateTime, or_, literal
 from sqlalchemy.orm.attributes import flag_modified
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
 from dotenv import load_dotenv
-from sqlalchemy import text
 from datetime import datetime, timedelta
 from urllib.parse import urlencode, urlparse
 from typing import Optional, Dict, List
-from fastapi.responses import RedirectResponse, FileResponse, Response
+from pydantic import BaseModel
 import pdf_storage
 import engagement
 import shutil
@@ -21,8 +19,7 @@ import os
 import re
 import uuid
 import razorpay
-from pydantic import BaseModel
-import hmac, hashlib, base64, json, time, secret
+import hmac, hashlib, base64, json, time, secrets
 
 import models
 from database import engine, get_db
@@ -43,6 +40,7 @@ ALLOWED_FRONTEND_ORIGINS = {
     FRONTEND_URL,
 }
 
+
 # ==========================================
 # 0. Database Models & Safe Column Sync
 # ==========================================
@@ -60,9 +58,7 @@ class PyqFile(models.Base):
     subject_code = Column(String, default="")
     file_path = Column(String, nullable=False)
     file_size = Column(String, default="PDF")
-
-
-uploaded_by = Column(String, default="")
+    uploaded_by = Column(String, default="")
 
 
 class TeamMember(models.Base):
@@ -103,8 +99,7 @@ try:
 except Exception as e:
     print("DB Column Sync Warning:", e)
 
-# Ensure thumbnail & profile image columns can store permanent Base64 images on PostgreSQL
-# Ensure thumbnail & profile image columns can store permanent Base64 images on PostgreSQL
+# Ensure thumbnail, profile image, and multi-branch columns can store full values on PostgreSQL
 for tbl, col in [
     (models.BookFile.__tablename__, "thumbnail_path"),
     (models.Note.__tablename__, "thumbnail_path"),
@@ -252,7 +247,7 @@ def get_verified_email(request: Request, query_token: Optional[str] = None) -> O
     return verify_auth_token(token)
 
 
-# --- Dedicated Admin Auth Tokens (Completely separate from Student login) ---
+# --- Dedicated Admin & Staff Auth Tokens ---
 def create_admin_token(email: str) -> str:
     payload = {
         "email": email.strip().lower(),
@@ -343,7 +338,7 @@ def decode_staff_token(token: Optional[str]) -> Optional[dict]:
 
 
 def verify_pyq_staff(request: Request, db: Session) -> dict:
-    """Allows Main Admin OR an Active PYQ Member (instant kill-switch via DB check)."""
+    """Allows Main Admin OR an Active PYQ Member (instant kill-switch via live DB check)."""
     auth_header = request.headers.get("authorization", "")
     token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else None
     staff = decode_staff_token(token)
@@ -359,6 +354,7 @@ def verify_pyq_staff(request: Request, db: Session) -> dict:
     if not member:
         raise HTTPException(status_code=403, detail="Account disabled or removed by Admin.")
     return {"email": member.email, "role": member.role, "name": member.name}
+
 
 def get_user_by_email(db: Session, email: Optional[str]):
     if not email:
@@ -409,8 +405,8 @@ def serialize_branch_note(note: models.Note) -> dict:
     }
 
 
-def serialize_pyq(p: PyqFile) -> dict:
-    return {
+def serialize_pyq(p: PyqFile, include_uploader: bool = False) -> dict:
+    data = {
         "id": p.id,
         "title": p.title,
         "state_code": p.state_code,
@@ -422,8 +418,10 @@ def serialize_pyq(p: PyqFile) -> dict:
         "file_path": p.file_path,
         "file_size": p.file_size or "PDF",
         "price": 0,  # PYQs are always 100% Free
-        "uploaded_by": getattr(p, "uploaded_by", "") or "Admin",
     }
+    if include_uploader:
+        data["uploaded_by"] = getattr(p, "uploaded_by", "") or "Admin"
+    return data
 
 
 def safe_remove_file(path: Optional[str]):
@@ -590,22 +588,23 @@ def resolve_download_item(db: Session, item: dict) -> dict:
 oauth = OAuth()
 
 oauth.register(
-    name='google',
-    client_id=os.getenv('GOOGLE_CLIENT_ID'),
-    client_secret=os.getenv('GOOGLE_CLIENT_SECRET'),
-    server_metadata_url='https://accounts.google.com/.well-known/openid-configuration',
-    client_kwargs={'scope': 'openid email profile', 'timeout': 30.0}
+    name="google",
+    client_id=os.getenv("GOOGLE_CLIENT_ID"),
+    client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
+    server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
+    client_kwargs={"scope": "openid email profile", "timeout": 30.0}
 )
 
 oauth.register(
-    name='facebook',
-    client_id=os.getenv('FACEBOOK_CLIENT_ID'),
-    client_secret=os.getenv('FACEBOOK_CLIENT_SECRET'),
-    api_base_url='https://graph.facebook.com/v12.0/',
-    access_token_url='https://graph.facebook.com/v12.0/oauth/access_token',
-    authorize_url='https://www.facebook.com/v12.0/dialog/oauth',
-    client_kwargs={'scope': 'email public_profile'}
+    name="facebook",
+    client_id=os.getenv("FACEBOOK_CLIENT_ID"),
+    client_secret=os.getenv("FACEBOOK_CLIENT_SECRET"),
+    api_base_url="https://graph.facebook.com/v12.0/",
+    access_token_url="https://graph.facebook.com/v12.0/oauth/access_token",
+    authorize_url="https://www.facebook.com/v12.0/dialog/oauth",
+    client_kwargs={"scope": "email public_profile"}
 )
+
 
 # ==========================================
 # 4. API Routes (Auth, Users & Profile)
@@ -626,7 +625,7 @@ async def google_login(request: Request):
 async def google_callback(request: Request, db: Session = Depends(get_db)):
     try:
         token = await oauth.google.authorize_access_token(request)
-        user_info = token.get('userinfo') or {}
+        user_info = token.get("userinfo") or {}
         raw_email = user_info.get("email")
         email = raw_email.strip().lower() if raw_email else None
         name = (user_info.get("name") or (email.split("@")[0] if email else "User")).strip()
@@ -673,7 +672,7 @@ async def facebook_login(request: Request):
 async def facebook_callback(request: Request, db: Session = Depends(get_db)):
     try:
         token = await oauth.facebook.authorize_access_token(request)
-        resp = await oauth.facebook.get('me?fields=id,name,email,picture', token=token)
+        resp = await oauth.facebook.get("me?fields=id,name,email,picture", token=token)
         user_info = resp.json()
         raw_email = user_info.get("email")
         email = raw_email.strip().lower() if raw_email else None
@@ -757,15 +756,15 @@ def get_user_profile(email: str = None, db: Session = Depends(get_db)):
 
     active_premium = user_has_active_premium(db, user)
     expires_at = get_user_premium_expiry(db, user.id)
-    plan = (getattr(user, 'subscription_plan', None) or "Free User") if active_premium else "Free User"
-    downloads = getattr(user, 'downloads_count', 0) or 0
+    plan = (getattr(user, "subscription_plan", None) or "Free User") if active_premium else "Free User"
+    downloads = getattr(user, "downloads_count", 0) or 0
 
     if active_premium:
         validity_text = f"Valid till {expires_at.strftime('%d %b %Y')}" if expires_at else "1 Year Access"
     else:
         validity_text = "Free Access (Books & Short Notes)"
 
-    raw_items = getattr(user, 'purchased_items', []) or []
+    raw_items = getattr(user, "purchased_items", []) or []
     enriched_items = [
         resolve_download_item(db, item) if isinstance(item, dict) else item
         for item in raw_items
@@ -776,7 +775,7 @@ def get_user_profile(email: str = None, db: Session = Depends(get_db)):
         "name": user.name,
         "email": user.email,
         "is_premium": active_premium,
-        "profile_image": getattr(user, 'profile_image', None),
+        "profile_image": getattr(user, "profile_image", None),
         "subscription": {
             "plan": plan,
             "validity": validity_text
@@ -809,11 +808,11 @@ async def record_download(data: DownloadRequest, db: Session = Depends(get_db)):
         return {"error": "User not found"}
 
     try:
-        current_count = getattr(user, 'downloads_count', 0) or 0
+        current_count = getattr(user, "downloads_count", 0) or 0
         user.downloads_count = current_count + 1
 
         resolved_url = (data.url or data.file_url or data.file_path or "").strip() or None
-        current_items = list(getattr(user, 'purchased_items', []) or [])
+        current_items = list(getattr(user, "purchased_items", []) or [])
         norm_title = data.title.strip().lower()
 
         existing_idx = next(
@@ -875,7 +874,7 @@ async def record_download(data: DownloadRequest, db: Session = Depends(get_db)):
 
 @app.post("/api/user/upgrade-premium/")
 def upgrade_user_premium(request: Request, email: str = None, db: Session = Depends(get_db)):
-    verify_pyq_staff(request)
+    verify_admin(request)
     if not email:
         return {"error": "Email required"}
     user = get_user_by_email(db, email)
@@ -921,7 +920,6 @@ async def admin_upload_note(
     title: str = Form(...),
     subject: str = Form(...),
     category: str = Form(...),
-    
     price: int = Form(...),
     admin_email: Optional[str] = Form(None),
     file: UploadFile = File(...),
@@ -969,6 +967,7 @@ def delete_old_note(note_id: int, request: Request, admin_email: str = None, db:
 @app.get("/api/notes/{subject}")
 def get_notes_by_subject(subject: str, db: Session = Depends(get_db)):
     return db.query(models.NoteFile).filter(models.NoteFile.subject == subject).all()
+
 
 # ==========================================
 # 6. Admin Books Upload, Update & Delete (100% Free — Supabase Permanent Storage)
@@ -1059,7 +1058,7 @@ async def admin_upload_book(
         new_book = models.BookFile(
             title=title.strip(),
             category=category.strip(),
-            author=(author or "").strip(),              # 👈 YE ADD KARO (2)
+            author=(author or "").strip(),
             description=(description or "").strip(),
             thumbnail_path=final_thumb_path,
             file_path="pending",
@@ -1124,9 +1123,9 @@ async def update_book(
             book.title = title.strip()
         if category and category.strip():
             book.category = category.strip()
-        if author is not None:                  # 👈 YE ADD KARO (2) (small 'if')
+        if author is not None:
             book.author = author.strip()
-        if description is not None:             # 👈 YE ADD KARO (2)
+        if description is not None:
             book.description = description.strip()
 
         if thumbnail and thumbnail.filename:
@@ -1273,9 +1272,9 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
 
         # 1. Cryptographic signature check
         client.utility.verify_payment_signature({
-            'razorpay_order_id': data.razorpay_order_id,
-            'razorpay_payment_id': data.razorpay_payment_id,
-            'razorpay_signature': data.razorpay_signature
+            "razorpay_order_id": data.razorpay_order_id,
+            "razorpay_payment_id": data.razorpay_payment_id,
+            "razorpay_signature": data.razorpay_signature
         })
 
         # 2. Server-side amount & owner verification (blocks ₹1 tampering & cross-user replay)
@@ -1306,7 +1305,7 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
                 {"uid": user.id, "exp": expires_at}
             )
         else:
-            current_items = getattr(user, 'purchased_items', []) or []
+            current_items = getattr(user, "purchased_items", []) or []
             norm_title = data.item_title.strip().lower()
             already_unlocked = any(
                 isinstance(item, dict)
@@ -1355,6 +1354,10 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
         db.rollback()
         return {"error": str(e)}
 
+
+# ==========================================
+# Multi-Branch Helpers (Exact Token Filtering)
+# ==========================================
 ALL_BRANCH_TOKENS = {"all", "all-branches", "all_branches", "common", "1st-year", "first-year"}
 CANONICAL_BRANCH_SLUGS = ["cse", "cse-aiml", "cse-ds", "it", "ece", "me", "ce", "ee"]
 
@@ -1433,6 +1436,7 @@ def apply_branch_filter(query, column, target_branch: Optional[str], db: Session
             padded_col.like(f"%,{cleaned},%"),
         )
     )
+
 
 # ==========================================
 # 8. Freemium Branch Notes API (Secure Download, GET, Upload, UPDATE, DELETE)
@@ -1656,6 +1660,7 @@ async def update_branch_note(
         db.rollback()
         return {"error": f"Update error: {str(e)}"}
 
+
 @app.delete("/api/branch-notes/{note_id}")
 def delete_branch_note(note_id: int, request: Request, admin_email: str = None, db: Session = Depends(get_db)):
     verify_admin(request)
@@ -1677,7 +1682,7 @@ def delete_branch_note(note_id: int, request: Request, admin_email: str = None, 
 
 
 # ==========================================
-# 9. Free PYQ Papers API (Admin Upload, Edit, Delete — 100% Secured)
+# 9. Free PYQ Papers API (Admin + Verified PYQ-Only Members — 100% Secured)
 # ==========================================
 @app.api_route("/api/pyqs/file/{pyq_id}", methods=["GET", "HEAD"])
 def serve_pyq_pdf(
@@ -1737,7 +1742,15 @@ def get_pyqs(
         query = query.filter(func.lower(PyqFile.semester) == semester.strip().lower())
 
     items = query.order_by(PyqFile.id.desc()).all()
-    return [serialize_pyq(p) for p in items]
+    # Public endpoint: never expose staff/admin login emails
+    return [serialize_pyq(p, include_uploader=False) for p in items]
+
+
+@app.get("/api/admin/pyqs/all")
+def get_all_pyqs_staff(request: Request, db: Session = Depends(get_db)):
+    verify_pyq_staff(request, db)
+    items = db.query(PyqFile).order_by(PyqFile.id.desc()).all()
+    return [serialize_pyq(p, include_uploader=True) for p in items]
 
 
 @app.post("/api/admin/pyqs/upload/")
@@ -1754,7 +1767,7 @@ async def admin_upload_pyq(
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
-    verify_admin(request)
+    staff = verify_pyq_staff(request, db)
     try:
         normalized_branch = normalize_branch_value(branch=branch, branches=branches, uppercase=True)
         pdf_bytes = await pdf_storage.validate_and_read_pdf(file)
@@ -1779,7 +1792,7 @@ async def admin_upload_pyq(
 
         db.commit()
         db.refresh(new_pyq)
-        return {"message": "PYQ Uploaded Successfully", "pyq": serialize_pyq(new_pyq)}
+        return {"message": "PYQ Uploaded Successfully", "pyq": serialize_pyq(new_pyq, include_uploader=True)}
     except HTTPException:
         db.rollback()
         raise
@@ -1801,13 +1814,13 @@ async def admin_update_pyq(
     file: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db)
 ):
-    verify_admin(request)
+    staff = verify_pyq_staff(request, db)
     pyq = db.query(PyqFile).filter(PyqFile.id == pyq_id).first()
     if not pyq:
         return {"error": "PYQ not found"}
 
-        if staff["role"] != "admin" and (getattr(pyq, "uploaded_by", "") or "").lower() != staff["email"].lower():
-            raise HTTPException(status_code=403, detail="Aap sirf apne upload kiye hue PYQ edit kar sakte hain.")
+    if staff["role"] != "admin" and (getattr(pyq, "uploaded_by", "") or "").strip().lower() != staff["email"].strip().lower():
+        raise HTTPException(status_code=403, detail="Aap sirf apne upload kiye hue PYQ edit kar sakte hain.")
 
     try:
         if title and title.strip():
@@ -1833,7 +1846,7 @@ async def admin_update_pyq(
 
         db.commit()
         db.refresh(pyq)
-        return {"message": "PYQ Updated Successfully", "pyq": serialize_pyq(pyq)}
+        return {"message": "PYQ Updated Successfully", "pyq": serialize_pyq(pyq, include_uploader=True)}
     except HTTPException:
         db.rollback()
         raise
@@ -1857,7 +1870,7 @@ def admin_delete_pyq(pyq_id: int, request: Request, db: Session = Depends(get_db
 
 
 # ==========================================
-# 10. Dedicated Admin Auth & Console APIs
+# 10. Dedicated Admin Auth, Team Members & Console APIs
 # ==========================================
 class AdminLoginRequest(BaseModel):
     email: str
@@ -1932,11 +1945,13 @@ def get_admin_session(request: Request, db: Session = Depends(get_db)):
 def list_team_members(request: Request, db: Session = Depends(get_db)):
     verify_admin(request)
     members = db.query(TeamMember).order_by(TeamMember.id.desc()).all()
-    pyq_counts = dict(
-        db.query(func.lower(PyqFile.uploaded_by), func.count(PyqFile.id))
+    pyq_counts = {
+        (email_key or "").lower(): count
+        for email_key, count in db.query(func.lower(PyqFile.uploaded_by), func.count(PyqFile.id))
         .group_by(func.lower(PyqFile.uploaded_by))
         .all()
-    )
+        if email_key
+    }
     return [
         {
             "id": m.id,
@@ -1954,12 +1969,14 @@ def list_team_members(request: Request, db: Session = Depends(get_db)):
 @app.post("/api/admin/members")
 def add_team_member(data: AddMemberRequest, request: Request, db: Session = Depends(get_db)):
     verify_admin(request)
-    name_clean = data.name.strip()
+    name_clean = data.name.strip()[:80]
     email_clean = data.email.strip().lower()
     pass_clean = data.password.strip()
 
-    if not name_clean or not email_clean or len(pass_clean) < 6:
-        raise HTTPException(status_code=400, detail="Name, valid Email, aur kam se kam 6-character Password chahiye.")
+    if not name_clean or "@" not in email_clean or "." not in email_clean.split("@")[-1]:
+        raise HTTPException(status_code=400, detail="Valid Name aur Email address dalein.")
+    if len(pass_clean) < 6 or len(pass_clean) > 128:
+        raise HTTPException(status_code=400, detail="Password 6 se 128 characters ke beech hona chahiye.")
     if email_clean == ADMIN_EMAIL:
         raise HTTPException(status_code=400, detail="Main Admin email ko member nahi bana sakte.")
 
@@ -2117,11 +2134,10 @@ def admin_toggle_user_premium(
         db.rollback()
         return {"error": str(e)}
 
-        # ==========================================
+
+# ==========================================
 # 11. Live Analytics Tracking & Graph APIs (Zero Fake Data, IST Timezone)
 # ==========================================
-from sqlalchemy import DateTime
-
 IST_OFFSET = timedelta(hours=5, minutes=30)
 
 
