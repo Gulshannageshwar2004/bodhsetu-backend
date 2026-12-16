@@ -26,6 +26,7 @@ from database import engine, get_db
 
 load_dotenv()
 
+ADMIN_SECRET_PATH = os.getenv("ADMIN_SECRET_PATH", "admin").strip().strip("/")
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "gulasanak094@gmail.com").strip().lower()
 BACKEND_URL = os.getenv("BACKEND_URL", "https://bodhsetu-backend.onrender.com").rstrip("/")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://www.bodhsetu.in").rstrip("/")
@@ -2029,6 +2030,14 @@ def toggle_team_member(member_id: int, request: Request, db: Session = Depends(g
 
 
 @app.delete("/api/admin/members/{member_id}")
+def delete_team_member(member_id: int, request: Request, db: Session = Depends(get_db)):
+    verify_admin(request)
+    member = db.query(TeamMember).filter(TeamMember.id == member_id).first()
+    if not member:
+        raise HTTPException(status_code=404, detail="Member not found")
+    db.delete(member)
+    db.commit()
+    return {"message": "Member removed permanently"}
 class CreateInviteRequest(BaseModel):
     label: Optional[str] = ""
     email: Optional[str] = ""
@@ -2078,7 +2087,8 @@ def create_team_invite(data: CreateInviteRequest, request: Request, db: Session 
     db.commit()
     db.refresh(invite)
 
-    invite_url = f"{FRONTEND_URL}/admin/invite?token={raw_token}"
+    invite_url = f"{FRONTEND_URL}/{ADMIN_SECRET_PATH}/invite?token={raw_token}"
+
     ist_exp = (expires_at + timedelta(hours=5, minutes=30)).strftime("%d %b %Y, %I:%M %p")
     return {
         "id": invite.id,
@@ -2222,14 +2232,7 @@ def accept_team_invite(data: AcceptInviteRequest, request: Request, db: Session 
         "token": token,
         "message": "Account activated! Redirecting to PYQ Uploader Console...",
     }
-def delete_team_member(member_id: int, request: Request, db: Session = Depends(get_db)):
-    verify_admin(request)
-    member = db.query(TeamMember).filter(TeamMember.id == member_id).first()
-    if not member:
-        raise HTTPException(status_code=404, detail="Member not found")
-    db.delete(member)
-    db.commit()
-    return {"message": "Member removed permanently"}
+
 
 
 @app.get("/api/admin/overview")
