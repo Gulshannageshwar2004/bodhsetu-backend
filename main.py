@@ -1373,12 +1373,33 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
         db.rollback()
         return {"error": str(e)}
 
-
 # ==========================================
-# Multi-Branch Helpers (Exact Token Filtering)
+# Multi-Branch Helpers (Degree-Isolated Exact Token Filtering)
 # ==========================================
 ALL_BRANCH_TOKENS = {"all", "all-branches", "all_branches", "common", "1st-year", "first-year"}
 CANONICAL_BRANCH_SLUGS = ["cse", "cse-aiml", "cse-ds", "it", "ece", "me", "ce", "ee"]
+
+POLYTECHNIC_BRANCH_SLUGS = {"poly-cse", "poly-me", "poly-ce", "poly-ee", "poly-ece", "poly-it"}
+PHARMACY_BRANCH_SLUGS = {"b-pharm", "d-pharm", "m-pharm", "pharmaceutics", "pharmacology", "pharm-chem"}
+MBA_BRANCH_SLUGS = {"mba-core", "mba-marketing", "mba-finance", "mba-hr", "mba-operations", "mba-analytics"}
+MTECH_BRANCH_SLUGS = {"mtech-cse", "mtech-ds-ai", "mtech-vlsi", "mtech-me", "mtech-ce", "mtech-ee"}
+
+DEGREE_ALL_TOKEN_MAP = {
+    **{s: "poly-all" for s in POLYTECHNIC_BRANCH_SLUGS},
+    **{s: "pharmacy-all" for s in PHARMACY_BRANCH_SLUGS},
+    **{s: "mba-all" for s in MBA_BRANCH_SLUGS},
+    **{s: "mtech-all" for s in MTECH_BRANCH_SLUGS},
+}
+
+ALL_KNOWN_ORDERED_SLUGS = (
+    CANONICAL_BRANCH_SLUGS
+    + sorted(POLYTECHNIC_BRANCH_SLUGS)
+    + sorted(PHARMACY_BRANCH_SLUGS)
+    + sorted(MBA_BRANCH_SLUGS)
+    + sorted(MTECH_BRANCH_SLUGS)
+)
+
+SAFE_BRANCH_SLUG_RE = re.compile(r"^[a-z0-9._-]+$")
 
 
 def normalize_branch_value(
@@ -1404,6 +1425,11 @@ def normalize_branch_value(
                 continue
             if clean_lower in ALL_BRANCH_TOKENS:
                 return "ALL" if uppercase else "all"
+            if not SAFE_BRANCH_SLUG_RE.fullmatch(clean_lower):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid branch identifier: {clean_lower}",
+                )
             if clean_lower not in seen:
                 seen.add(clean_lower)
                 tokens.append(clean_lower)
@@ -1414,11 +1440,12 @@ def normalize_branch_value(
             detail="Please select at least one branch or 'All Branches'.",
         )
 
-    if set(CANONICAL_BRANCH_SLUGS).issubset(seen):
+    # Exact equality: sirf tabhi 'all' banega jab exactly 8 B.Tech branches select hon
+    if seen == set(CANONICAL_BRANCH_SLUGS):
         return "ALL" if uppercase else "all"
 
-    ordered = [b for b in CANONICAL_BRANCH_SLUGS if b in seen] + [
-        b for b in tokens if b not in CANONICAL_BRANCH_SLUGS
+    ordered = [b for b in ALL_KNOWN_ORDERED_SLUGS if b in seen] + [
+        b for b in tokens if b not in ALL_KNOWN_ORDERED_SLUGS
     ]
     if uppercase:
         ordered = [b.upper() for b in ordered]
@@ -1426,10 +1453,17 @@ def normalize_branch_value(
 
 
 def apply_branch_filter(query, column, target_branch: Optional[str], db: Session):
-    """Exact token filter: 'all' aur multi-branch CSV dono match karega, zero substring leakage ke saath."""
+    """Degree-isolated exact token filter: zero substring leakage, zero cross-degree 'all' leakage, aur strict slug validation."""
     cleaned = (target_branch or "").strip().lower()
     if not cleaned or cleaned in ALL_BRANCH_TOKENS:
         return query
+
+    # Reject comma-injection, SQL wildcards (%, ;, quotes), ya malformed slugs
+    if not SAFE_BRANCH_SLUG_RE.fullmatch(cleaned):
+        return query.filter(literal(False))
+
+    # B.Tech branches match 'all' (backward compatible); Polytechnic/Pharmacy/MBA/M.Tech apna isolated group token match karenge
+    group_all_token = DEGREE_ALL_TOKEN_MAP.get(cleaned, "all")
 
     try:
         bind = db.get_bind()
@@ -1443,18 +1477,24 @@ def apply_branch_filter(query, column, target_branch: Optional[str], db: Session
         branch_arr = func.string_to_array(clean_csv, ",")
         return query.filter(
             or_(
-                clean_csv == "all",
-                branch_arr.op("&&")(func.string_to_array(f"{cleaned},all", ",")),
+                clean_csv == group_all_token,
+                branch_arr.op("&&")(
+                    func.string_to_array(f"{cleaned},{group_all_token}", ",")
+                ),
             )
         )
 
+    safe_cleaned = cleaned.replace("\\", "\\\\").replace("_", "\\_")
+    safe_group_all = group_all_token.replace("\\", "\\\\").replace("_", "\\_")
     padded_col = literal(",") + clean_csv + literal(",")
     return query.filter(
         or_(
-            clean_csv == "all",
-            padded_col.like(f"%,{cleaned},%"),
+            clean_csv == group_all_token,
+            padded_col.like(f"%,{safe_cleaned},%", escape="\\"),
+            padded_col.like(f"%,{safe_group_all},%", escape="\\"),
         )
     )
+
 
 
 # ==========================================
@@ -2088,7 +2128,6 @@ def create_team_invite(data: CreateInviteRequest, request: Request, db: Session 
     db.refresh(invite)
 
     invite_url = f"{FRONTEND_URL}/{ADMIN_SECRET_PATH}/invite?token={raw_token}"
-
     ist_exp = (expires_at + timedelta(hours=5, minutes=30)).strftime("%d %b %Y, %I:%M %p")
     return {
         "id": invite.id,
@@ -2455,7 +2494,7 @@ def track_public_analytics(
         return {"ok": False, "detail": "Ignored"}
 
     path = (data.page_path or "/").strip()
-    if path.startswith("/admin"):
+    if path.lower().startswith("/admin") or (ADMIN_SECRET_PATH  and path.startswith(f"/{ADMIN_SECRET_PATH}")):
         return {"ok": True, "ignored": "admin_path"}
 
     log_analytics_event(

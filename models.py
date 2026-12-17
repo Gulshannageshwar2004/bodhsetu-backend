@@ -60,7 +60,6 @@ class BookFile(Base):
 
 # For free notes and premium notes
 
-    from sqlalchemy import Column, Integer, String, Boolean
 # Agar pehle se Base import hai toh theek hai, warna database.py se import kar lena
 
 class Note(Base):
