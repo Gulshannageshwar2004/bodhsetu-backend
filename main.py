@@ -2389,11 +2389,11 @@ def admin_toggle_user_premium(
         db.rollback()
         return {"error": str(e)}
 
-
 # ==========================================
 # 11. Live Analytics Tracking & Graph APIs (Zero Fake Data, IST Timezone)
 # ==========================================
 IST_OFFSET = timedelta(hours=5, minutes=30)
+ALLOWED_ANALYTICS_DAYS = {1, 7, 30, 60, 90}
 
 
 class AnalyticsEvent(models.Base):
@@ -2417,6 +2417,13 @@ try:
     AnalyticsEvent.__table__.create(bind=engine, checkfirst=True)
 except Exception as e:
     print("Analytics Table Sync Warning:", e)
+
+
+def _clean_analytics_text(val: Optional[str], max_len: int) -> str:
+    if not val:
+        return ""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(val)).strip()
+    return cleaned[:max_len]
 
 
 def _parse_user_agent(ua: str):
@@ -2458,12 +2465,12 @@ def log_analytics_event(
         device, browser = _parse_user_agent(ua) if request else ("Server", "System")
         ip_h = _hash_ip(get_client_ip(request)) if request else ""
         ev = AnalyticsEvent(
-            event_type=event_type.strip().lower()[:30],
-            page_path=(page_path or "/")[:180],
-            item_title=(item_title or "")[:180],
-            category=(category or "")[:60],
-            amount=int(amount or 0),
-            user_email=(user_email or "").strip().lower()[:120],
+            event_type=_clean_analytics_text(event_type, 30).lower(),
+            page_path=_clean_analytics_text(page_path or "/", 180) or "/",
+            item_title=_clean_analytics_text(item_title, 180),
+            category=_clean_analytics_text(category, 60),
+            amount=max(0, int(amount or 0)),
+            user_email=_clean_analytics_text(user_email, 120).lower(),
             device_type=device,
             browser=browser,
             ip_hash=ip_h,
@@ -2493,8 +2500,15 @@ def track_public_analytics(
     if ev_type not in ("visit", "click"):
         return {"ok": False, "detail": "Ignored"}
 
-    path = (data.page_path or "/").strip()
-    if path.lower().startswith("/admin") or (ADMIN_SECRET_PATH  and path.startswith(f"/{ADMIN_SECRET_PATH}")):
+    path = _clean_analytics_text(data.page_path or "/", 180) or "/"
+    path_lower = path.lower()
+    secret_prefix = f"/{ADMIN_SECRET_PATH.strip('/').lower()}" if ADMIN_SECRET_PATH else ""
+
+    if (
+        path_lower.startswith("/admin")
+        or path_lower.startswith("/topics/studio")
+        or (secret_prefix and path_lower.startswith(secret_prefix))
+    ):
         return {"ok": True, "ignored": "admin_path"}
 
     log_analytics_event(
@@ -2512,27 +2526,60 @@ def track_public_analytics(
 @app.get("/api/admin/analytics")
 def get_admin_analytics(
     request: Request,
+    response: Response,
     days: int = 7,
+    limit: int = 15,
     db: Session = Depends(get_db)
 ):
     verify_admin(request)
-    days = 30 if days >= 30 else 7
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
 
-    now_ist = datetime.utcnow() + IST_OFFSET
+    # Strictly clamp/snap allowed windows (1d Live, 7d, 1M=30d, 2M=60d, 3M=90d)
+    if days >= 90:
+        days = 90
+    elif days >= 60:
+        days = 60
+    elif days >= 30:
+        days = 30
+    elif days == 1:
+        days = 1
+    else:
+        days = 7
+
+    safe_limit = min(max(int(limit or 15), 1), 100)
+
+    now_utc = datetime.utcnow()
+    now_ist = now_utc + IST_OFFSET
     today_date = now_ist.date()
     start_date = today_date - timedelta(days=days - 1)
     start_utc = datetime.combine(start_date, datetime.min.time()) - IST_OFFSET
+    live_cutoff_utc = now_utc - timedelta(minutes=5)
 
+    # Lightweight column query for fast 30/60/90-day aggregation
     events = (
-        db.query(AnalyticsEvent)
+        db.query(
+            AnalyticsEvent.id,
+            AnalyticsEvent.event_type,
+            AnalyticsEvent.page_path,
+            AnalyticsEvent.item_title,
+            AnalyticsEvent.amount,
+            AnalyticsEvent.user_email,
+            AnalyticsEvent.device_type,
+            AnalyticsEvent.browser,
+            AnalyticsEvent.ip_hash,
+            AnalyticsEvent.created_at,
+        )
         .filter(AnalyticsEvent.created_at >= start_utc)
         .order_by(AnalyticsEvent.created_at.desc())
         .all()
     )
 
-    # Pre-fill EVERY date with strictly 0 (Zero fake data)
+    # Pre-fill EVERY date & month with strictly 0 (Zero fake data)
     daily_map = {}
     ordered_dates = []
+    monthly_map = {}
+    ordered_months = []
+
     for i in range(days):
         d = start_date + timedelta(days=i)
         key = d.isoformat()
@@ -2545,12 +2592,24 @@ def get_admin_analytics(
             "downloads": 0,
             "revenue": 0,
         }
+        m_key = d.strftime("%Y-%m")
+        if m_key not in monthly_map:
+            ordered_months.append(m_key)
+            monthly_map[m_key] = {
+                "month": m_key,
+                "label": d.strftime("%b %Y"),
+                "visits": 0,
+                "clicks": 0,
+                "downloads": 0,
+                "revenue": 0,
+            }
 
-    section_counts = {"Home": 0, "Notes": 0, "Books": 0, "PYQ": 0, "Other": 0}
+    section_counts = {"Home": 0, "Notes": 0, "Books": 0, "PYQ": 0, "Topics": 0, "Other": 0}
     device_counts = {"Mobile": 0, "Desktop": 0}
     browser_counts = {"Chrome": 0, "Safari": 0, "Edge": 0, "Firefox": 0, "Other": 0}
     item_stats = {}
     unique_ips = set()
+    active_now_keys = set()
 
     total_visits = 0
     total_clicks = 0
@@ -2559,14 +2618,24 @@ def get_admin_analytics(
     real_orders = 0
 
     for ev in events:
-        ist_dt = (ev.created_at or datetime.utcnow()) + IST_OFFSET
+        ev_utc = ev.created_at or now_utc
+        ist_dt = ev_utc + IST_OFFSET
         day_key = ist_dt.date().isoformat()
+        month_key = ist_dt.strftime("%Y-%m")
         bucket = daily_map.get(day_key)
+        m_bucket = monthly_map.get(month_key)
+
+        if ev_utc >= live_cutoff_utc:
+            active_id = ev.ip_hash or ev.user_email
+            if active_id:
+                active_now_keys.add(active_id)
 
         if ev.event_type == "visit":
             total_visits += 1
             if bucket:
                 bucket["visits"] += 1
+            if m_bucket:
+                m_bucket["visits"] += 1
             if ev.ip_hash:
                 unique_ips.add(ev.ip_hash)
 
@@ -2579,6 +2648,8 @@ def get_admin_analytics(
                 section_counts["PYQ"] += 1
             elif "/book" in p:
                 section_counts["Books"] += 1
+            elif "/topics" in p:
+                section_counts["Topics"] += 1
             else:
                 section_counts["Other"] += 1
 
@@ -2591,6 +2662,8 @@ def get_admin_analytics(
             total_clicks += 1
             if bucket:
                 bucket["clicks"] += 1
+            if m_bucket:
+                m_bucket["clicks"] += 1
             title = (ev.item_title or "").strip()
             if title:
                 st = item_stats.setdefault(title, {"title": title, "clicks": 0, "downloads": 0})
@@ -2600,6 +2673,8 @@ def get_admin_analytics(
             total_downloads += 1
             if bucket:
                 bucket["downloads"] += 1
+            if m_bucket:
+                m_bucket["downloads"] += 1
             title = (ev.item_title or "").strip()
             if title:
                 st = item_stats.setdefault(title, {"title": title, "clicks": 0, "downloads": 0})
@@ -2611,18 +2686,23 @@ def get_admin_analytics(
             real_revenue += amt
             if bucket:
                 bucket["revenue"] += amt
+            if m_bucket:
+                m_bucket["revenue"] += amt
 
-    today_bucket = daily_map.get(today_date.isoformat(), {"visits": 0, "clicks": 0, "downloads": 0, "revenue": 0})
+    today_bucket = daily_map.get(
+        today_date.isoformat(),
+        {"visits": 0, "clicks": 0, "downloads": 0, "revenue": 0},
+    )
 
     top_items = sorted(
         item_stats.values(),
         key=lambda x: (x["downloads"], x["clicks"]),
-        reverse=True
+        reverse=True,
     )[:8]
 
     recent_logs = []
-    for ev in events[:15]:
-        ist_dt = (ev.created_at or datetime.utcnow()) + IST_OFFSET
+    for ev in events[:safe_limit]:
+        ist_dt = (ev.created_at or now_utc) + IST_OFFSET
         recent_logs.append({
             "id": ev.id,
             "type": ev.event_type,
@@ -2635,11 +2715,22 @@ def get_admin_analytics(
             "time": ist_dt.strftime("%d %b, %I:%M %p"),
         })
 
+    range_labels = {
+        1: "Today (Live)",
+        7: "Last 7 Days",
+        30: "Last 1 Month",
+        60: "Last 2 Months",
+        90: "Last 3 Months",
+    }
+
     return {
         "days": days,
+        "range_label": range_labels.get(days, f"Last {days} Days"),
+        "server_time_ist": now_ist.strftime("%d %b, %I:%M:%S %p IST"),
         "summary": {
             "total_visits": total_visits,
             "unique_visitors": len(unique_ips),
+            "active_now": len(active_now_keys),
             "total_clicks": total_clicks,
             "total_downloads": total_downloads,
             "real_revenue": real_revenue,
@@ -2650,6 +2741,7 @@ def get_admin_analytics(
             "today_revenue": today_bucket["revenue"],
         },
         "daily_series": [daily_map[k] for k in ordered_dates],
+        "monthly_series": [monthly_map[k] for k in ordered_months],
         "section_breakdown": [{"name": k, "count": v} for k, v in section_counts.items()],
         "device_stats": [{"name": k, "count": v} for k, v in device_counts.items()],
         "browser_stats": [{"name": k, "count": v} for k, v in browser_counts.items()],
