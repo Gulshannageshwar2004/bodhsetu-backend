@@ -1383,12 +1383,16 @@ POLYTECHNIC_BRANCH_SLUGS = {"poly-cse", "poly-me", "poly-ce", "poly-ee", "poly-e
 PHARMACY_BRANCH_SLUGS = {"b-pharm", "d-pharm", "m-pharm", "pharmaceutics", "pharmacology", "pharm-chem"}
 MBA_BRANCH_SLUGS = {"mba-core", "mba-marketing", "mba-finance", "mba-hr", "mba-operations", "mba-analytics"}
 MTECH_BRANCH_SLUGS = {"mtech-cse", "mtech-ds-ai", "mtech-vlsi", "mtech-me", "mtech-ce", "mtech-ee"}
+NURSING_BRANCH_SLUGS = {"bsc-nursing", "gnm-nursing", "anm-nursing", "pb-bsc-nursing", "msc-nursing"}
+
 
 DEGREE_ALL_TOKEN_MAP = {
     **{s: "poly-all" for s in POLYTECHNIC_BRANCH_SLUGS},
     **{s: "pharmacy-all" for s in PHARMACY_BRANCH_SLUGS},
     **{s: "mba-all" for s in MBA_BRANCH_SLUGS},
     **{s: "mtech-all" for s in MTECH_BRANCH_SLUGS},
+    **{s: "nursing-all" for s in NURSING_BRANCH_SLUGS},
+
 }
 
 ALL_KNOWN_ORDERED_SLUGS = (
@@ -1397,6 +1401,7 @@ ALL_KNOWN_ORDERED_SLUGS = (
     + sorted(PHARMACY_BRANCH_SLUGS)
     + sorted(MBA_BRANCH_SLUGS)
     + sorted(MTECH_BRANCH_SLUGS)
+    + sorted(NURSING_BRANCH_SLUGS)
 )
 
 SAFE_BRANCH_SLUG_RE = re.compile(r"^[a-z0-9._-]+$")
