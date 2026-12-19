@@ -8,7 +8,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
 from dotenv import load_dotenv
-from datetime import datetime, timedelta
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlencode, urlparse
 from typing import Optional, Dict, List
 from pydantic import BaseModel
@@ -34,12 +34,33 @@ FRONTEND_URL = os.getenv("FRONTEND_URL", "https://www.bodhsetu.in").rstrip("/")
 YEARLY_PREMIUM_PRICE = 499
 DEFAULT_HD_NOTE_PRICE = 19
 
-ALLOWED_FRONTEND_ORIGINS = {
-    "https://bodhsetu.in",
-    "https://www.bodhsetu.in",
-    "https://bodhsetu-frontend.vercel.app",
-    FRONTEND_URL,
-}
+# Seasonal Offer Config (IST) — Auto-reverts to YEARLY_PREMIUM_PRICE after end time
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+YEARLY_OFFER_LABEL = "New Year Offer"
+YEARLY_OFFER_DISCOUNT_PERCENT = 40
+YEARLY_OFFER_PRICE = 299
+YEARLY_OFFER_START_IST = datetime(2026, 12, 19, 0, 0, 0, tzinfo=IST_TZ)
+YEARLY_OFFER_END_IST = datetime(2027, 1, 22, 23, 59, 59, tzinfo=IST_TZ)
+
+
+def get_yearly_pricing_state() -> dict:
+    now_ist = datetime.now(IST_TZ)
+    is_offer_active = YEARLY_OFFER_START_IST <= now_ist <= YEARLY_OFFER_END_IST
+    active_price = YEARLY_OFFER_PRICE if is_offer_active else YEARLY_PREMIUM_PRICE
+    return {
+        "base_price": YEARLY_PREMIUM_PRICE,
+        "active_price": active_price,
+        "discount_percent": YEARLY_OFFER_DISCOUNT_PERCENT if is_offer_active else 0,
+        "savings": YEARLY_PREMIUM_PRICE - active_price,
+        "is_offer_active": is_offer_active,
+        "offer_label": YEARLY_OFFER_LABEL if is_offer_active else None,
+        "valid_until_iso": YEARLY_OFFER_END_IST.isoformat() if is_offer_active else None,
+        "valid_until_display": "22 Jan" if is_offer_active else None,
+    }
+
+
+def get_active_yearly_price() -> int:
+    return int(get_yearly_pricing_state()["active_price"])
 
 
 # ==========================================
@@ -1221,58 +1242,36 @@ def get_razorpay_client():
         )
     return razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
 
+YEARLY_PREMIUM_PRICE = 499
+DEFAULT_HD_NOTE_PRICE = 19
 
-def resolve_expected_price(db: Session, item_type: str, item_title: Optional[str], fallback_amount: int = 0) -> int:
-    t = (item_type or "").strip().lower()
-    if t == "premium":
-        return YEARLY_PREMIUM_PRICE
-
-    if item_title:
-        note = db.query(models.Note).filter(
-            func.lower(models.Note.title) == item_title.strip().lower()
-        ).first()
-        if note and (getattr(note, "price", 0) or 0) > 0:
-            return int(note.price)
-
-    if fallback_amount >= YEARLY_PREMIUM_PRICE:
-        return YEARLY_PREMIUM_PRICE
-    return DEFAULT_HD_NOTE_PRICE
+# Seasonal Offer Config (IST) — Auto-reverts to YEARLY_PREMIUM_PRICE after end time
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+YEARLY_OFFER_LABEL = "New Year Offer"
+YEARLY_OFFER_DISCOUNT_PERCENT = 40
+YEARLY_OFFER_PRICE = 299
+YEARLY_OFFER_START_IST = datetime(2026, 12, 19, 0, 0, 0, tzinfo=IST_TZ)
+YEARLY_OFFER_END_IST = datetime(2027, 1, 22, 23, 59, 59, tzinfo=IST_TZ)
 
 
-@app.post("/api/payment/create-order/")
-def create_payment_order(
-    email: str,
-    amount: int = 0,
-    item_type: str = "",
-    item_title: Optional[str] = None,
-    db: Session = Depends(get_db)
-):
-    try:
-        client = get_razorpay_client()
-        inferred_type = item_type or ("premium" if amount >= YEARLY_PREMIUM_PRICE else "note")
-        final_rupees = resolve_expected_price(db, inferred_type, item_title, fallback_amount=amount)
-        order_amount = final_rupees * 100
+def get_yearly_pricing_state() -> dict:
+    now_ist = datetime.now(IST_TZ)
+    is_offer_active = YEARLY_OFFER_START_IST <= now_ist <= YEARLY_OFFER_END_IST
+    active_price = YEARLY_OFFER_PRICE if is_offer_active else YEARLY_PREMIUM_PRICE
+    return {
+        "base_price": YEARLY_PREMIUM_PRICE,
+        "active_price": active_price,
+        "discount_percent": YEARLY_OFFER_DISCOUNT_PERCENT if is_offer_active else 0,
+        "savings": YEARLY_PREMIUM_PRICE - active_price,
+        "is_offer_active": is_offer_active,
+        "offer_label": YEARLY_OFFER_LABEL if is_offer_active else None,
+        "valid_until_iso": YEARLY_OFFER_END_IST.isoformat() if is_offer_active else None,
+        "valid_until_display": "22 Jan" if is_offer_active else None,
+    }
 
-        order = client.order.create({
-            "amount": order_amount,
-            "currency": "INR",
-            "receipt": f"receipt_{uuid.uuid4().hex[:8]}",
-            "payment_capture": 1,
-            "notes": {
-                "email": email.strip().lower(),
-                "item_type": inferred_type,
-                "item_title": (item_title or "")[:100],
-            }
-        })
-        return {
-            "order_id": order["id"],
-            "amount": order_amount,
-            "key_id": RAZORPAY_KEY_ID,
-        }
-    except HTTPException as he:
-        return {"error": he.detail}
-    except Exception as e:
-        return {"error": str(e)}
+
+def get_active_yearly_price() -> int:
+    return int(get_yearly_pricing_state()["active_price"])
 
 
 class VerifyPaymentRequest(BaseModel):
