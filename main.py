@@ -206,7 +206,7 @@ app.mount("/static", StaticFiles(directory="static"), name="static")
 
 AUTH_SECRET = os.getenv("AUTH_SECRET") or os.getenv("SESSION_SECRET", "bodhsetu-super-secret-session-key")
 
-# Brute-force rate limiter for /api/admin/login
+# Brute-force rate limiter for /api/admin/login & /api/admin/invite/accept
 ADMIN_LOGIN_ATTEMPTS: Dict[str, List[float]] = {}
 MAX_ADMIN_LOGIN_ATTEMPTS = 5
 ADMIN_LOGIN_WINDOW_SECONDS = 900  # 15 minutes
@@ -235,6 +235,8 @@ def record_failed_admin_login(ip: str):
     recent = [ts for ts in ADMIN_LOGIN_ATTEMPTS.get(ip, []) if now - ts < ADMIN_LOGIN_WINDOW_SECONDS]
     recent.append(now)
     ADMIN_LOGIN_ATTEMPTS[ip] = recent
+
+
 def clear_admin_login_attempts(ip: str):
     ADMIN_LOGIN_ATTEMPTS.pop(ip, None)
 
@@ -258,7 +260,7 @@ def get_safe_frontend_origin(request: Request) -> str:
     return FRONTEND_URL
 
 
-# --- Student Auth Tokens ---
+# --- Student Auth Tokens (Strictly Isolated from Staff Tokens) ---
 def create_auth_token(email: str) -> str:
     payload = {
         "email": email.strip().lower(),
@@ -280,6 +282,9 @@ def verify_auth_token(token: Optional[str]) -> Optional[str]:
             return None
         payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode()).decode())
         if payload.get("exp", 0) < int(time.time()):
+            return None
+        # Block staff/pyq_uploader tokens from impersonating student/creator OAuth sessions
+        if payload.get("role") not in (None, "user"):
             return None
         return (payload.get("email") or "").strip().lower() or None
     except Exception:
@@ -332,6 +337,13 @@ def verify_admin(request: Request) -> str:
     if not verified_admin_email:
         raise HTTPException(status_code=403, detail="Unauthorized: Dedicated Admin login required")
     return verified_admin_email
+
+
+def get_staff_admin_email(request: Request) -> Optional[str]:
+    """Non-throwing verifier for Super Admin Console tokens (strictly blocks pyq_uploader)."""
+    auth_header = request.headers.get("authorization", "")
+    token = auth_header.replace("Bearer ", "").strip() if auth_header.startswith("Bearer ") else None
+    return verify_admin_token(token)
 
 
 def hash_member_password(password: str) -> str:
@@ -531,6 +543,8 @@ def _local_file_exists(url_or_ref: Optional[str]) -> bool:
     if not url_or_ref:
         return False
     ref = url_or_ref.strip()
+    if ref.startswith("private:db:"):
+        return True
     if ref.startswith("private:"):
         fname = os.path.basename(ref.replace("private:", "", 1))
         return bool(fname) and os.path.exists(os.path.join(PRIVATE_PREMIUM_DIR, fname))
@@ -1270,36 +1284,64 @@ def get_razorpay_client():
         )
     return razorpay.Client(auth=(RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET))
 
-YEARLY_PREMIUM_PRICE = 499
-DEFAULT_HD_NOTE_PRICE = 19
 
-# Seasonal Offer Config (IST) — Auto-reverts to YEARLY_PREMIUM_PRICE after end time
-IST_TZ = timezone(timedelta(hours=5, minutes=30))
-YEARLY_OFFER_LABEL = "New Year Offer"
-YEARLY_OFFER_DISCOUNT_PERCENT = 40
-YEARLY_OFFER_PRICE = 299
-YEARLY_OFFER_START_IST = datetime(2026, 12, 19, 0, 0, 0, tzinfo=IST_TZ)
-YEARLY_OFFER_END_IST = datetime(2027, 1, 22, 23, 59, 59, tzinfo=IST_TZ)
-
-
-def get_yearly_pricing_state() -> dict:
-    now_ist = datetime.now(IST_TZ)
-    is_offer_active = YEARLY_OFFER_START_IST <= now_ist <= YEARLY_OFFER_END_IST
-    active_price = YEARLY_OFFER_PRICE if is_offer_active else YEARLY_PREMIUM_PRICE
-    return {
-        "base_price": YEARLY_PREMIUM_PRICE,
-        "active_price": active_price,
-        "discount_percent": YEARLY_OFFER_DISCOUNT_PERCENT if is_offer_active else 0,
-        "savings": YEARLY_PREMIUM_PRICE - active_price,
-        "is_offer_active": is_offer_active,
-        "offer_label": YEARLY_OFFER_LABEL if is_offer_active else None,
-        "valid_until_iso": YEARLY_OFFER_END_IST.isoformat() if is_offer_active else None,
-        "valid_until_display": "22 Jan" if is_offer_active else None,
-    }
+def resolve_expected_price(db: Session, item_type: str, item_title: str) -> int:
+    if (item_type or "").strip().lower() == "premium":
+        return get_active_yearly_price()
+    norm_title = (item_title or "").strip().lower()
+    if norm_title:
+        matched_note = db.query(models.Note).filter(
+            func.lower(models.Note.title) == norm_title
+        ).first()
+        if matched_note:
+            note_price = int(getattr(matched_note, "price", 0) or 0)
+            if note_price > 0:
+                return note_price
+    return DEFAULT_HD_NOTE_PRICE
 
 
-def get_active_yearly_price() -> int:
-    return int(get_yearly_pricing_state()["active_price"])
+@app.get("/api/pricing/yearly")
+def get_yearly_pricing():
+    return get_yearly_pricing_state()
+
+
+class CreateOrderRequest(BaseModel):
+    email: Optional[str] = ""
+    item_title: str
+    item_type: str
+    amount: Optional[int] = None  # Ignored — server enforces tamper-proof price
+
+
+@app.post("/api/payment/create-order/")
+def create_payment_order(data: CreateOrderRequest, db: Session = Depends(get_db)):
+    try:
+        client = get_razorpay_client()
+        expected_rupees = resolve_expected_price(db, data.item_type, data.item_title)
+        amount_paise = expected_rupees * 100
+
+        order = client.order.create({
+            "amount": amount_paise,
+            "currency": "INR",
+            "payment_capture": 1,
+            "notes": {
+                "email": (data.email or "").strip().lower(),
+                "item_title": data.item_title.strip()[:120],
+                "item_type": data.item_type.strip().lower(),
+            },
+        })
+        return {
+            "order_id": order["id"],
+            "id": order["id"],
+            "amount": order["amount"],
+            "currency": order.get("currency", "INR"),
+            "key_id": RAZORPAY_KEY_ID,
+            "key": RAZORPAY_KEY_ID,
+            "price_inr": expected_rupees,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Order creation failed: {str(e)}")
 
 
 class VerifyPaymentRequest(BaseModel):
@@ -1400,6 +1442,7 @@ def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
         db.rollback()
         return {"error": str(e)}
 
+
 # ==========================================
 # Multi-Branch Helpers (Degree-Isolated Exact Token Filtering)
 # ==========================================
@@ -1412,14 +1455,12 @@ MBA_BRANCH_SLUGS = {"mba-core", "mba-marketing", "mba-finance", "mba-hr", "mba-o
 MTECH_BRANCH_SLUGS = {"mtech-cse", "mtech-ds-ai", "mtech-vlsi", "mtech-me", "mtech-ce", "mtech-ee"}
 NURSING_BRANCH_SLUGS = {"bsc-nursing", "gnm-nursing", "anm-nursing", "pb-bsc-nursing", "msc-nursing"}
 
-
 DEGREE_ALL_TOKEN_MAP = {
     **{s: "poly-all" for s in POLYTECHNIC_BRANCH_SLUGS},
     **{s: "pharmacy-all" for s in PHARMACY_BRANCH_SLUGS},
     **{s: "mba-all" for s in MBA_BRANCH_SLUGS},
     **{s: "mtech-all" for s in MTECH_BRANCH_SLUGS},
     **{s: "nursing-all" for s in NURSING_BRANCH_SLUGS},
-
 }
 
 ALL_KNOWN_ORDERED_SLUGS = (
@@ -1490,11 +1531,9 @@ def apply_branch_filter(query, column, target_branch: Optional[str], db: Session
     if not cleaned or cleaned in ALL_BRANCH_TOKENS:
         return query
 
-    # Reject comma-injection, SQL wildcards (%, ;, quotes), ya malformed slugs
     if not SAFE_BRANCH_SLUG_RE.fullmatch(cleaned):
         return query.filter(literal(False))
 
-    # B.Tech branches match 'all' (backward compatible); Polytechnic/Pharmacy/MBA/M.Tech apna isolated group token match karenge
     group_all_token = DEGREE_ALL_TOKEN_MAP.get(cleaned, "all")
 
     try:
@@ -1526,7 +1565,6 @@ def apply_branch_filter(query, column, target_branch: Optional[str], db: Session
             padded_col.like(f"%,{safe_group_all},%", escape="\\"),
         )
     )
-
 
 
 # ==========================================
@@ -2110,6 +2148,8 @@ def delete_team_member(member_id: int, request: Request, db: Session = Depends(g
     db.delete(member)
     db.commit()
     return {"message": "Member removed permanently"}
+
+
 class CreateInviteRequest(BaseModel):
     label: Optional[str] = ""
     email: Optional[str] = ""
@@ -2305,7 +2345,6 @@ def accept_team_invite(data: AcceptInviteRequest, request: Request, db: Session 
     }
 
 
-
 @app.get("/api/admin/overview")
 def get_admin_overview(request: Request, db: Session = Depends(get_db)):
     verify_admin(request)
@@ -2420,6 +2459,7 @@ def admin_toggle_user_premium(
     except Exception as e:
         db.rollback()
         return {"error": str(e)}
+
 
 # ==========================================
 # 11. Live Analytics Tracking & Graph APIs (Zero Fake Data, IST Timezone)
@@ -2787,5 +2827,6 @@ app.include_router(
     create_creators_router(
         get_verified_email=get_verified_email,
         admin_email=ADMIN_EMAIL,
+        get_staff_admin_email=get_staff_admin_email,
     )
 )

@@ -513,6 +513,7 @@ def _get_creator_profile_visits(
 def create_creators_router(
     get_verified_email: Callable[[Request], Optional[str]],
     admin_email: str,
+    get_staff_admin_email: Optional[Callable[[Request], Optional[str]]] = None,
 ) -> APIRouter:
     router = APIRouter(tags=["BodhSetu Creators & Monetization"])
     normalized_admin_email = (admin_email or "").strip().lower()
@@ -524,29 +525,17 @@ def create_creators_router(
         return email.strip().lower()
 
     def require_admin(request: Request) -> str:
+        # 1. Dedicated Super Admin token from Admin Console (blocks pyq_uploader & students)
+        if get_staff_admin_email is not None:
+            staff_email = get_staff_admin_email(request)
+            if staff_email:
+                return staff_email.strip().lower()
+
+        # 2. Fallback: Google OAuth Admin token from Creator Studio
         email = require_email(request)
         if not normalized_admin_email or email != normalized_admin_email:
             raise HTTPException(status_code=403, detail="Admin access required.")
         return email
-
-    def require_creator(request: Request, db: Session = Depends(get_db)) -> Creator:
-        email = require_email(request)
-        creator = (
-            db.query(Creator)
-            .filter(func.lower(Creator.user_email) == email)
-            .first()
-        )
-        if not creator:
-            raise HTTPException(
-                status_code=403,
-                detail="Your educator profile is not active yet. Set it up in Creator Studio first.",
-            )
-        if creator.status == "suspended":
-            raise HTTPException(
-                status_code=403,
-                detail="Your creator account is currently suspended.",
-            )
-        return creator
 
     def enforce_pending_queue_limit(db: Session, creator: Creator, exclude_article_id: Optional[int] = None) -> None:
         if creator.is_verified or creator.user_email.lower() == normalized_admin_email:
