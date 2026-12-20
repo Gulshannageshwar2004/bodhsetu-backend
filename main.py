@@ -236,15 +236,17 @@ def record_failed_admin_login(ip: str):
     recent.append(now)
     ADMIN_LOGIN_ATTEMPTS[ip] = recent
 
-
 def clear_admin_login_attempts(ip: str):
-ADMIN_LOGIN_ATTEMPTS.pop(ip, None)
+    ADMIN_LOGIN_ATTEMPTS.pop(ip, None)
+
 ALLOWED_FRONTEND_ORIGINS = {
     "https://bodhsetu.in",
     "https://www.bodhsetu.in",
     "http://localhost:3000",
     "http://127.0.0.1:3000",
 }
+
+def get_safe_frontend_origin(request: Request):
 
 def get_safe_frontend_origin(request: Request) -> str:
     candidate = request.query_params.get("origin") or request.headers.get("referer") or ""
