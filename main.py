@@ -7,6 +7,7 @@ from sqlalchemy import text, func, Column, Integer, String, Boolean, DateTime, o
 from sqlalchemy.orm.attributes import flag_modified
 from starlette.middleware.sessions import SessionMiddleware
 from authlib.integrations.starlette_client import OAuth
+from creators import create_creators_router, init_creator_tables
 from dotenv import load_dotenv
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlencode, urlparse
@@ -750,14 +751,35 @@ async def facebook_callback(request: Request, db: Session = Depends(get_db)):
 
 
 @app.get("/api/auth/me")
-def get_current_user_auth(request: Request):
+def get_current_user_auth(request: Request, db: Session = Depends(get_db)):
     verified_email = get_verified_email(request)
     if not verified_email:
-        return {"authenticated": False, "email": None, "is_admin": False}
+        return {
+            "authenticated": False,
+            "email": None,
+            "is_admin": False,
+            "is_creator": False,
+            "creator_handle": None,
+        }
+
+    from creators import Creator
+
+    clean_email = verified_email.strip().lower()
+    creator = (
+        db.query(Creator)
+        .filter(
+            func.lower(Creator.user_email) == clean_email,
+            Creator.status != "suspended",
+        )
+        .first()
+    )
+
     return {
         "authenticated": True,
         "email": verified_email,
-        "is_admin": verified_email == ADMIN_EMAIL
+        "is_admin": clean_email == (ADMIN_EMAIL or "").strip().lower(),
+        "is_creator": creator is not None,
+        "creator_handle": creator.handle if creator else None,
     }
 
 
@@ -2752,3 +2774,12 @@ def get_admin_analytics(
         "top_items": top_items,
         "recent_logs": recent_logs,
     }
+
+
+init_creator_tables()
+app.include_router(
+    create_creators_router(
+        get_verified_email=get_verified_email,
+        admin_email=ADMIN_EMAIL,
+    )
+)
