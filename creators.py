@@ -20,6 +20,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    or_,
 )
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -34,6 +35,7 @@ MIN_PAYOUT_THRESHOLD_INR = 500.0
 CREATOR_REVENUE_SHARE = 0.70
 UPI_SECURITY_HOLD_HOURS = 48
 MAX_ARTICLE_JSON_BYTES = 250_000  # 250 KB safety cap per article AST
+MAX_UNVERIFIED_PENDING_GUIDES = 3
 
 RESERVED_HANDLES = {
     "admin",
@@ -67,6 +69,13 @@ ALLOWED_DEPARTMENTS = {
 
 ALLOWED_DIFFICULTIES = {"Beginner", "Intermediate", "Advanced"}
 ALLOWED_BANNER_COLORS = {"slate", "blue", "teal", "emerald", "amber", "indigo"}
+ALLOWED_ARTICLE_STATUSES = {
+    "draft",
+    "pending_review",
+    "published",
+    "changes_requested",
+    "rejected",
+}
 
 HANDLE_RE = re.compile(r"^[a-z0-9_]{3,28}$")
 SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -187,7 +196,7 @@ def is_upi_in_security_hold(upi_updated_at: Optional[datetime]) -> tuple[bool, O
 
 
 # ==============================================================================
-# SQLALCHEMY MODELS (7 CLEAN TABLES)
+# SQLALCHEMY MODELS (8 CLEAN TABLES — ZERO ALTER TABLE NEEDED)
 # ==============================================================================
 class Creator(Base):
     __tablename__ = "creators"
@@ -261,6 +270,19 @@ class ArticleViewDaily(Base):
     created_at = Column(DateTime(timezone=True), default=now_utc, nullable=False)
 
 
+class CreatorProfileVisitDaily(Base):
+    __tablename__ = "creator_profile_visits_daily"
+    __table_args__ = (
+        UniqueConstraint("creator_id", "visitor_hash", "visit_date", name="uq_creator_profile_visit_day"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    creator_id = Column(Integer, ForeignKey("creators.id", ondelete="CASCADE"), index=True, nullable=False)
+    visitor_hash = Column(String(64), nullable=False)
+    visit_date = Column(String(10), index=True, nullable=False)  # YYYY-MM-DD (IST)
+    created_at = Column(DateTime(timezone=True), default=now_utc, nullable=False)
+
+
 class ArticleHelpfulVote(Base):
     __tablename__ = "article_helpful_votes"
     __table_args__ = (
@@ -320,6 +342,14 @@ class InviteCreatorRequest(BaseModel):
     is_verified: bool = True
 
 
+class OnboardCreatorRequest(BaseModel):
+    display_name: str = Field(..., min_length=2, max_length=120)
+    handle: Optional[str] = Field(None, max_length=28)
+    college: str = Field("", max_length=160)
+    expertise: str = Field("", max_length=160)
+    bio: str = Field("", max_length=400)
+
+
 class UpdateCreatorProfileRequest(BaseModel):
     display_name: str = Field(..., min_length=2, max_length=120)
     handle: str = Field(..., min_length=3, max_length=28)
@@ -351,6 +381,30 @@ class SaveArticleRequest(BaseModel):
     submit_for_review: bool = False
 
 
+class AdminUpdateArticleRequest(BaseModel):
+    department_slug: str = Field(..., min_length=2, max_length=48)
+    subject_slug: str = Field(..., min_length=2, max_length=120)
+    subject_title: str = Field(..., min_length=2, max_length=140)
+    unit_number: int = Field(1, ge=1, le=12)
+    title: str = Field(..., min_length=5, max_length=180)
+    summary: str = Field("", max_length=360)
+    difficulty: str = Field("Beginner", max_length=24)
+    reading_time_mins: int = Field(5, ge=1, le=90)
+    content_json: Dict[str, Any]
+    status: Optional[str] = Field(None, max_length=28)
+    review_note: Optional[str] = Field(None, max_length=600)
+
+
+class AdminArticleStatusRequest(BaseModel):
+    status: str = Field(..., pattern="^(draft|pending_review|published|changes_requested|rejected)$")
+    review_note: str = Field("", max_length=600)
+
+
+class AdminManageCreatorRequest(BaseModel):
+    is_verified: Optional[bool] = None
+    status: Optional[str] = Field(None, pattern="^(active|suspended)$")
+
+
 class ReviewDecisionRequest(BaseModel):
     decision: str = Field(..., pattern="^(approve|changes_requested|reject)$")
     review_note: str = Field("", max_length=600)
@@ -372,7 +426,7 @@ class MarkPayoutPaidRequest(BaseModel):
 
 
 # ==============================================================================
-# SERIALIZERS (STRICT PUBLIC VS PRIVATE SEPARATION)
+# SERIALIZERS & SHARED HELPERS (STRICT PUBLIC VS PRIVATE SEPARATION)
 # ==============================================================================
 def serialize_public_creator(creator: Creator) -> Dict[str, Any]:
     """Never expose email, UPI, PAN, or earnings on public endpoints."""
@@ -440,6 +494,19 @@ def _generate_unique_handle(db: Session, base_name: str) -> str:
     return candidate
 
 
+def _get_creator_profile_visits(
+    db: Session,
+    creator_id: int,
+    since_date: Optional[str] = None,
+) -> int:
+    q = db.query(func.count(CreatorProfileVisitDaily.id)).filter(
+        CreatorProfileVisitDaily.creator_id == creator_id
+    )
+    if since_date:
+        q = q.filter(CreatorProfileVisitDaily.visit_date >= since_date)
+    return int(q.scalar() or 0)
+
+
 # ==============================================================================
 # ROUTER FACTORY (ZERO CIRCULAR IMPORTS WITH main.py)
 # ==============================================================================
@@ -472,7 +539,7 @@ def create_creators_router(
         if not creator:
             raise HTTPException(
                 status_code=403,
-                detail="Invite-only access: your account is not enrolled in BodhSetu Creator Program.",
+                detail="Your educator profile is not active yet. Set it up in Creator Studio first.",
             )
         if creator.status == "suspended":
             raise HTTPException(
@@ -481,8 +548,27 @@ def create_creators_router(
             )
         return creator
 
+    def enforce_pending_queue_limit(db: Session, creator: Creator, exclude_article_id: Optional[int] = None) -> None:
+        if creator.is_verified or creator.user_email.lower() == normalized_admin_email:
+            return
+        q = db.query(func.count(TopicArticle.id)).filter(
+            TopicArticle.creator_id == creator.id,
+            TopicArticle.status == "pending_review",
+        )
+        if exclude_article_id is not None:
+            q = q.filter(TopicArticle.id != exclude_article_id)
+        pending_count = int(q.scalar() or 0)
+        if pending_count >= MAX_UNVERIFIED_PENDING_GUIDES:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"You already have {MAX_UNVERIFIED_PENDING_GUIDES} guides pending review. "
+                    "Wait for editorial approval before submitting more."
+                ),
+            )
+
     # --------------------------------------------------------------------------
-    # 1. PUBLIC CREATOR PROFILE & PUBLISHED ARTICLES (NO AUTH REQUIRED)
+    # 1. PUBLIC CREATOR PROFILE, VISITS & PUBLISHED ARTICLES (NO AUTH REQUIRED)
     # --------------------------------------------------------------------------
     @router.get("/api/creators/public/{handle}")
     def get_public_creator_profile(handle: str, db: Session = Depends(get_db)):
@@ -510,6 +596,7 @@ def create_creators_router(
 
         total_reads = sum(a.views_count for a in articles)
         total_helpful = sum(a.helpful_count for a in articles)
+        profile_visits = _get_creator_profile_visits(db, creator.id)
 
         return {
             "creator": serialize_public_creator(creator),
@@ -517,29 +604,96 @@ def create_creators_router(
                 "published_guides": len(articles),
                 "total_reads": total_reads,
                 "total_helpful": total_helpful,
+                "profile_visits": profile_visits,
             },
             "articles": [serialize_article_card(a) for a in articles],
         }
+
+    @router.post("/api/creators/public/{handle}/visit")
+    def record_creator_profile_visit(
+        handle: str,
+        request: Request,
+        db: Session = Depends(get_db),
+    ):
+        clean_handle = handle.strip().lower().lstrip("@")
+        if not HANDLE_RE.match(clean_handle):
+            raise HTTPException(status_code=404, detail="Creator not found.")
+
+        creator = (
+            db.query(Creator)
+            .filter(Creator.handle == clean_handle, Creator.status != "suspended")
+            .first()
+        )
+        if not creator:
+            raise HTTPException(status_code=404, detail="Creator not found.")
+
+        # Exclude creator's own profile visits
+        viewer_email = get_verified_email(request)
+        if viewer_email and creator.user_email.lower() == viewer_email.strip().lower():
+            return {
+                "counted": False,
+                "reason": "self_visit",
+                "profile_visits": _get_creator_profile_visits(db, creator.id),
+            }
+
+        today = today_ist_str()
+        visitor_hash = build_viewer_hash(
+            ip=get_client_ip(request),
+            user_agent=request.headers.get("user-agent", ""),
+            scope=f"creator_profile:{creator.id}",
+            date_str=today,
+        )
+
+        try:
+            db.add(
+                CreatorProfileVisitDaily(
+                    creator_id=creator.id,
+                    visitor_hash=visitor_hash,
+                    visit_date=today,
+                )
+            )
+            db.commit()
+            return {
+                "counted": True,
+                "profile_visits": _get_creator_profile_visits(db, creator.id),
+            }
+        except IntegrityError:
+            db.rollback()
+            return {
+                "counted": False,
+                "reason": "already_counted_today",
+                "profile_visits": _get_creator_profile_visits(db, creator.id),
+            }
 
     @router.get("/api/topics/articles")
     def list_published_articles(
         department: Optional[str] = Query(None),
         subject: Optional[str] = Query(None),
+        q: Optional[str] = Query(None, max_length=100),
         limit: int = Query(50, ge=1, le=100),
         db: Session = Depends(get_db),
     ):
-        q = (
+        query = (
             db.query(TopicArticle, Creator)
             .join(Creator, Creator.id == TopicArticle.creator_id)
             .filter(TopicArticle.status == "published", Creator.status != "suspended")
         )
         if department:
-            q = q.filter(TopicArticle.department_slug == department.strip().lower())
+            query = query.filter(TopicArticle.department_slug == department.strip().lower())
         if subject:
-            q = q.filter(TopicArticle.subject_slug == subject.strip().lower())
+            query = query.filter(TopicArticle.subject_slug == subject.strip().lower())
+        if q and q.strip():
+            pattern = f"%{q.strip()}%"
+            query = query.filter(
+                or_(
+                    TopicArticle.title.ilike(pattern),
+                    TopicArticle.subject_title.ilike(pattern),
+                    TopicArticle.summary.ilike(pattern),
+                )
+            )
 
         rows = (
-            q.order_by(TopicArticle.unit_number.asc(), TopicArticle.published_at.desc())
+            query.order_by(TopicArticle.published_at.desc(), TopicArticle.unit_number.asc())
             .limit(limit)
             .all()
         )
@@ -670,8 +824,134 @@ def create_creators_router(
         return {"voted": True, "helpful_count": article.helpful_count}
 
     # --------------------------------------------------------------------------
-    # 3. CREATOR STUDIO (INVITE-ONLY PRIVATE WORKSPACE)
+    # 3. SELF-ONBOARDING, PROFILE SUMMARY & CREATOR STUDIO WORKSPACE
     # --------------------------------------------------------------------------
+    @router.post("/api/creator/onboard")
+    def onboard_self_as_creator(
+        body: OnboardCreatorRequest,
+        request: Request,
+        db: Session = Depends(get_db),
+    ):
+        email = require_email(request)
+        existing = (
+            db.query(Creator)
+            .filter(func.lower(Creator.user_email) == email)
+            .first()
+        )
+        if existing:
+            if existing.status == "suspended":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Your creator account is suspended.",
+                )
+            return {
+                "message": "Creator profile already active.",
+                "creator": serialize_public_creator(existing),
+            }
+
+        if body.handle and body.handle.strip():
+            clean_handle = body.handle.strip().lower().lstrip("@")
+            if not HANDLE_RE.match(clean_handle) or clean_handle in RESERVED_HANDLES:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Handle must be 3–28 lowercase letters, numbers, or underscores.",
+                )
+            if db.query(Creator).filter(Creator.handle == clean_handle).first():
+                raise HTTPException(status_code=409, detail="This handle is already taken.")
+        else:
+            clean_handle = _generate_unique_handle(db, body.display_name)
+
+        creator = Creator(
+            user_email=email,
+            handle=clean_handle,
+            display_name=body.display_name.strip(),
+            college=body.college.strip(),
+            expertise=body.expertise.strip(),
+            bio=body.bio.strip(),
+            status="active",
+            is_verified=(email == normalized_admin_email),
+        )
+        db.add(creator)
+        db.commit()
+        db.refresh(creator)
+        return {
+            "message": f"Welcome @{creator.handle}! Your Creator Studio is ready.",
+            "creator": serialize_public_creator(creator),
+        }
+
+    @router.get("/api/creator/me/summary")
+    def get_my_creator_summary(
+        request: Request,
+        db: Session = Depends(get_db),
+    ):
+        """Lightweight summary for bodhsetu.in/profile (never throws 403 for students)."""
+        email = require_email(request)
+        is_admin = bool(normalized_admin_email and email == normalized_admin_email)
+        creator = (
+            db.query(Creator)
+            .filter(func.lower(Creator.user_email) == email)
+            .first()
+        )
+        if not creator:
+            return {
+                "is_creator": False,
+                "is_admin": is_admin,
+                "creator": None,
+                "stats": None,
+            }
+
+        articles = (
+            db.query(TopicArticle)
+            .filter(TopicArticle.creator_id == creator.id)
+            .all()
+        )
+        cutoff_28d = (datetime.now(IST) - timedelta(days=28)).strftime("%Y-%m-%d")
+        article_ids = [a.id for a in articles]
+        views_28d = 0
+        if article_ids:
+            views_28d = int(
+                db.query(func.count(ArticleViewDaily.id))
+                .filter(
+                    ArticleViewDaily.article_id.in_(article_ids),
+                    ArticleViewDaily.view_date >= cutoff_28d,
+                )
+                .scalar()
+                or 0
+            )
+
+        profile_visits = _get_creator_profile_visits(db, creator.id)
+        pending_balance_inr = round(
+            float(
+                db.query(func.coalesce(func.sum(PayoutLedger.creator_share_70_inr), 0.0))
+                .filter(
+                    PayoutLedger.creator_id == creator.id,
+                    PayoutLedger.status != "paid",
+                )
+                .scalar()
+                or 0.0
+            ),
+            2,
+        )
+
+        return {
+            "is_creator": creator.status != "suspended",
+            "is_admin": is_admin,
+            "creator": {
+                **serialize_public_creator(creator),
+                "status": creator.status,
+            },
+            "stats": {
+                "total_guides": len(articles),
+                "published_guides": sum(1 for a in articles if a.status == "published"),
+                "pending_review": sum(1 for a in articles if a.status == "pending_review"),
+                "total_reads": sum(a.views_count for a in articles),
+                "views_last_28_days": views_28d,
+                "profile_visits": profile_visits,
+                "total_helpful": sum(a.helpful_count for a in articles),
+                "pending_balance_inr": pending_balance_inr,
+            },
+        }
+
     @router.get("/api/creator/studio/overview")
     def get_creator_studio_overview(
         creator: Creator = Depends(require_creator),
@@ -688,7 +968,6 @@ def create_creators_router(
             .all()
         )
 
-        # Last 28 days verified views (IST)
         cutoff_28d = (datetime.now(IST) - timedelta(days=28)).strftime("%Y-%m-%d")
         article_ids = [a.id for a in articles]
         views_28d = 0
@@ -714,6 +993,9 @@ def create_creators_router(
                 .scalar()
                 or 0
             )
+
+        profile_visits_total = _get_creator_profile_visits(db, creator.id)
+        profile_visits_28d = _get_creator_profile_visits(db, creator.id, since_date=cutoff_28d)
 
         payout_profile = (
             db.query(CreatorPayoutProfile)
@@ -753,6 +1035,8 @@ def create_creators_router(
                 "total_verified_reads": sum(a.views_count for a in articles),
                 "views_last_28_days": int(views_28d),
                 "views_current_month": int(current_month_views),
+                "profile_visits": profile_visits_total,
+                "profile_visits_28d": profile_visits_28d,
                 "total_helpful": sum(a.helpful_count for a in articles),
             },
             "monetization": {
@@ -915,6 +1199,8 @@ def create_creators_router(
         db: Session = Depends(get_db),
     ):
         _validate_content_json(body.content_json)
+        if body.submit_for_review:
+            enforce_pending_queue_limit(db, creator)
 
         dept = body.department_slug.strip().lower()
         if dept not in ALLOWED_DEPARTMENTS:
@@ -970,6 +1256,9 @@ def create_creators_router(
         if not article:
             raise HTTPException(status_code=404, detail="Article not found.")
 
+        if body.submit_for_review:
+            enforce_pending_queue_limit(db, creator, exclude_article_id=article.id)
+
         dept = body.department_slug.strip().lower()
         if dept not in ALLOWED_DEPARTMENTS:
             raise HTTPException(status_code=400, detail="Invalid department track.")
@@ -986,7 +1275,7 @@ def create_creators_router(
         article.reading_time_mins = body.reading_time_mins
         article.content_json = body.content_json
 
-        # Any edit to an article goes through admin review before publishing
+        # Any creator edit goes through editorial review before publishing
         article.status = "pending_review" if body.submit_for_review else "draft"
         if body.submit_for_review:
             article.review_note = ""
@@ -999,7 +1288,7 @@ def create_creators_router(
         }
 
     # --------------------------------------------------------------------------
-    # 5. ADMIN PANEL: INVITE CREATORS, REVIEW QUEUE, 70% ADSENSE POOL & PAYOUTS
+    # 5. ADMIN PANEL: FULL EDITORIAL CONTROL, CREATORS, 70% POOL & PAYOUTS
     # --------------------------------------------------------------------------
     @router.post("/api/admin/creators/invite")
     def admin_invite_creator(
@@ -1042,6 +1331,32 @@ def create_creators_router(
             "creator": serialize_public_creator(creator),
         }
 
+    @router.post("/api/admin/creators/{creator_id}/manage")
+    def admin_manage_creator(
+        creator_id: int,
+        body: AdminManageCreatorRequest,
+        _admin: str = Depends(require_admin),
+        db: Session = Depends(get_db),
+    ):
+        creator = db.query(Creator).filter(Creator.id == creator_id).first()
+        if not creator:
+            raise HTTPException(status_code=404, detail="Creator not found.")
+
+        if body.is_verified is not None:
+            creator.is_verified = body.is_verified
+        if body.status is not None:
+            creator.status = body.status
+
+        db.commit()
+        db.refresh(creator)
+        return {
+            "message": f"Updated @{creator.handle}.",
+            "creator": {
+                **serialize_public_creator(creator),
+                "status": creator.status,
+            },
+        }
+
     @router.get("/api/admin/creators/list")
     def admin_list_creators(
         _admin: str = Depends(require_admin),
@@ -1066,6 +1381,7 @@ def create_creators_router(
                     "display_name": c.display_name,
                     "status": c.status,
                     "is_verified": c.is_verified,
+                    "profile_visits": _get_creator_profile_visits(db, c.id),
                     "upi_configured": payout is not None,
                     "upi_masked": payout.upi_masked if payout else "",
                     "in_48h_hold": in_hold,
@@ -1092,6 +1408,135 @@ def create_creators_router(
             item["content_json"] = article.content_json
             items.append(item)
         return {"queue": items}
+
+    @router.get("/api/admin/articles/all")
+    def admin_list_all_articles(
+        status: Optional[str] = Query(None),
+        limit: int = Query(100, ge=1, le=200),
+        _admin: str = Depends(require_admin),
+        db: Session = Depends(get_db),
+    ):
+        q = (
+            db.query(TopicArticle, Creator)
+            .join(Creator, Creator.id == TopicArticle.creator_id)
+        )
+        if status and status.strip().lower() in ALLOWED_ARTICLE_STATUSES:
+            q = q.filter(TopicArticle.status == status.strip().lower())
+
+        rows = q.order_by(TopicArticle.updated_at.desc()).limit(limit).all()
+        return {
+            "articles": [serialize_article_card(article, creator) for article, creator in rows]
+        }
+
+    @router.get("/api/admin/articles/{article_id}")
+    def admin_get_article_detail(
+        article_id: int,
+        _admin: str = Depends(require_admin),
+        db: Session = Depends(get_db),
+    ):
+        row = (
+            db.query(TopicArticle, Creator)
+            .join(Creator, Creator.id == TopicArticle.creator_id)
+            .filter(TopicArticle.id == article_id)
+            .first()
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="Article not found.")
+        article, creator = row
+        payload = serialize_article_card(article, creator)
+        payload["content_json"] = article.content_json
+        return payload
+
+    @router.put("/api/admin/articles/{article_id}")
+    def admin_update_any_article(
+        article_id: int,
+        body: AdminUpdateArticleRequest,
+        _admin: str = Depends(require_admin),
+        db: Session = Depends(get_db),
+    ):
+        """Allows Admin to edit/improve any student guide while preserving author credit."""
+        _validate_content_json(body.content_json)
+
+        row = (
+            db.query(TopicArticle, Creator)
+            .join(Creator, Creator.id == TopicArticle.creator_id)
+            .filter(TopicArticle.id == article_id)
+            .first()
+        )
+        if not row:
+            raise HTTPException(status_code=404, detail="Article not found.")
+        article, creator = row
+
+        dept = body.department_slug.strip().lower()
+        if dept not in ALLOWED_DEPARTMENTS:
+            raise HTTPException(status_code=400, detail="Invalid department track.")
+
+        article.department_slug = dept
+        article.subject_slug = slugify(body.subject_slug, max_len=100)
+        article.subject_title = body.subject_title.strip()
+        article.unit_number = body.unit_number
+        article.title = body.title.strip()
+        article.summary = body.summary.strip()
+        article.difficulty = (
+            body.difficulty.strip() if body.difficulty.strip() in ALLOWED_DIFFICULTIES else "Beginner"
+        )
+        article.reading_time_mins = body.reading_time_mins
+        article.content_json = body.content_json
+
+        if body.status:
+            next_status = body.status.strip().lower()
+            if next_status not in ALLOWED_ARTICLE_STATUSES:
+                raise HTTPException(status_code=400, detail="Invalid article status.")
+            article.status = next_status
+            if next_status == "published" and not article.published_at:
+                article.published_at = now_utc()
+            if next_status == "published":
+                article.review_note = ""
+
+        if body.review_note is not None and article.status != "published":
+            article.review_note = body.review_note.strip()
+
+        db.commit()
+        db.refresh(article)
+        return {
+            "message": f"Guide updated ({article.status}).",
+            "article": serialize_article_card(article, creator),
+        }
+
+    @router.post("/api/admin/articles/{article_id}/status")
+    def admin_change_article_status(
+        article_id: int,
+        body: AdminArticleStatusRequest,
+        _admin: str = Depends(require_admin),
+        db: Session = Depends(get_db),
+    ):
+        article = db.query(TopicArticle).filter(TopicArticle.id == article_id).first()
+        if not article:
+            raise HTTPException(status_code=404, detail="Article not found.")
+
+        article.status = body.status
+        if body.status == "published":
+            article.review_note = ""
+            if not article.published_at:
+                article.published_at = now_utc()
+        elif body.review_note.strip():
+            article.review_note = body.review_note.strip()
+
+        db.commit()
+        return {"message": f"Article status changed to {article.status}.", "status": article.status}
+
+    @router.delete("/api/admin/articles/{article_id}")
+    def admin_delete_article(
+        article_id: int,
+        _admin: str = Depends(require_admin),
+        db: Session = Depends(get_db),
+    ):
+        article = db.query(TopicArticle).filter(TopicArticle.id == article_id).first()
+        if not article:
+            raise HTTPException(status_code=404, detail="Article not found.")
+        db.delete(article)
+        db.commit()
+        return {"message": "Article deleted permanently.", "id": article_id}
 
     @router.post("/api/admin/articles/{article_id}/review")
     def admin_review_article(
