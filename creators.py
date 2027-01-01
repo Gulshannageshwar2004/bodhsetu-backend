@@ -148,6 +148,7 @@ def is_safe_http_url(url: Optional[str]) -> bool:
     trimmed = url.strip()
     return (
         len(trimmed) <= 500
+        and not any(ch.isspace() for ch in trimmed)
         and (trimmed.startswith("https://") or trimmed.startswith("http://"))
     )
 
@@ -537,6 +538,33 @@ def create_creators_router(
             raise HTTPException(status_code=403, detail="Admin access required.")
         return email
 
+    def require_creator(
+        request: Request,
+        db: Session = Depends(get_db),
+    ) -> Creator:
+        email = require_email(request)
+        creator = (
+            db.query(Creator)
+            .filter(func.lower(Creator.user_email) == email)
+            .first()
+        )
+        if not creator:
+            raise HTTPException(
+                status_code=403,
+                detail="Creator profile not found. Complete creator onboarding first.",
+            )
+        if creator.status == "suspended":
+            raise HTTPException(
+                status_code=403,
+                detail="Your creator account is suspended.",
+            )
+        if creator.status not in {"invited", "active"}:
+            raise HTTPException(
+                status_code=403,
+                detail="Creator account is not active.",
+            )
+        return creator
+
     def enforce_pending_queue_limit(db: Session, creator: Creator, exclude_article_id: Optional[int] = None) -> None:
         if creator.is_verified or creator.user_email.lower() == normalized_admin_email:
             return
@@ -807,10 +835,15 @@ def create_creators_router(
             db.commit()
             return {"voted": False, "helpful_count": article.helpful_count}
 
-        db.add(ArticleHelpfulVote(article_id=article.id, voter_hash=voter_hash))
-        article.helpful_count = (article.helpful_count or 0) + 1
-        db.commit()
-        return {"voted": True, "helpful_count": article.helpful_count}
+        try:
+            db.add(ArticleHelpfulVote(article_id=article.id, voter_hash=voter_hash))
+            article.helpful_count = (article.helpful_count or 0) + 1
+            db.commit()
+            return {"voted": True, "helpful_count": article.helpful_count}
+        except IntegrityError:
+            db.rollback()
+            db.refresh(article)
+            return {"voted": True, "helpful_count": article.helpful_count}
 
     # --------------------------------------------------------------------------
     # 3. SELF-ONBOARDING, PROFILE SUMMARY & CREATOR STUDIO WORKSPACE
@@ -860,9 +893,16 @@ def create_creators_router(
             status="active",
             is_verified=(email == normalized_admin_email),
         )
-        db.add(creator)
-        db.commit()
-        db.refresh(creator)
+        try:
+            db.add(creator)
+            db.commit()
+            db.refresh(creator)
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Creator profile or handle already exists. Please retry.",
+            )
         return {
             "message": f"Welcome @{creator.handle}! Your Creator Studio is ready.",
             "creator": serialize_public_creator(creator),
@@ -1097,8 +1137,12 @@ def create_creators_router(
         creator.social_links = sanitize_social_links(body.social_links)
         creator.status = "active"
 
-        db.commit()
-        db.refresh(creator)
+        try:
+            db.commit()
+            db.refresh(creator)
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="This handle is already taken.")
         return {"message": "Profile updated.", "creator": serialize_public_creator(creator)}
 
     @router.put("/api/creator/payout-profile")
@@ -1738,6 +1782,12 @@ def create_creators_router(
         ledger = db.query(PayoutLedger).filter(PayoutLedger.id == ledger_id).first()
         if not ledger:
             raise HTTPException(status_code=404, detail="Payout record not found.")
+
+        if ledger.status == "paid":
+            raise HTTPException(
+                status_code=409,
+                detail="This payout has already been marked as paid.",
+            )
 
         payout = (
             db.query(CreatorPayoutProfile)
