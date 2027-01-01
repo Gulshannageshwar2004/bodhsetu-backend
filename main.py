@@ -2597,20 +2597,24 @@ def track_public_analytics(
     )
     return {"ok": True}
 
-
 @app.get("/api/admin/analytics")
 def get_admin_analytics(
     request: Request,
     response: Response,
     days: int = 7,
-    limit: int = 15,
+    limit: int = 30,
+    log_period: str = "recent",
+    log_date: Optional[str] = None,
+    log_offset: int = 0,
     db: Session = Depends(get_db)
 ):
     verify_admin(request)
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
 
-    # Strictly clamp/snap allowed windows (1d Live, 7d, 1M=30d, 2M=60d, 3M=90d)
-    if days >= 90:
+    # Strictly clamp/snap allowed chart windows (1d Live, 7d, 1M=30d, 2M=60d, 3M=90d, 1Y=365d)
+    if days >= 365:
+        days = 365
+    elif days >= 90:
         days = 90
     elif days >= 60:
         days = 60
@@ -2621,7 +2625,12 @@ def get_admin_analytics(
     else:
         days = 7
 
-    safe_limit = min(max(int(limit or 15), 1), 100)
+    safe_limit = min(max(int(limit or 30), 1), 200)
+    safe_offset = max(int(log_offset or 0), 0)
+
+    clean_period = (log_period or "recent").strip().lower()
+    if clean_period not in {"recent", "day", "month", "year"}:
+        clean_period = "recent"
 
     now_utc = datetime.utcnow()
     now_ist = now_utc + IST_OFFSET
@@ -2630,7 +2639,7 @@ def get_admin_analytics(
     start_utc = datetime.combine(start_date, datetime.min.time()) - IST_OFFSET
     live_cutoff_utc = now_utc - timedelta(minutes=5)
 
-    # Lightweight column query for fast 30/60/90-day aggregation
+    # Lightweight column query for fast chart & KPI aggregation
     events = (
         db.query(
             AnalyticsEvent.id,
@@ -2775,8 +2784,72 @@ def get_admin_analytics(
         reverse=True,
     )[:8]
 
+    # Dedicated Activity Stream Query: Recent / Day / Month / Year + Pagination
+    log_q = db.query(
+        AnalyticsEvent.id,
+        AnalyticsEvent.event_type,
+        AnalyticsEvent.page_path,
+        AnalyticsEvent.item_title,
+        AnalyticsEvent.amount,
+        AnalyticsEvent.user_email,
+        AnalyticsEvent.device_type,
+        AnalyticsEvent.browser,
+        AnalyticsEvent.created_at,
+    )
+
+    raw_date = (log_date or "").strip()
+    active_date_value = ""
+
+    if clean_period == "day":
+        try:
+            target_d = datetime.strptime(raw_date, "%Y-%m-%d").date() if raw_date else today_date
+        except ValueError:
+            target_d = today_date
+        active_date_value = target_d.isoformat()
+        ist_start = datetime.combine(target_d, datetime.min.time())
+        ist_end = ist_start + timedelta(days=1)
+        log_q = log_q.filter(
+            AnalyticsEvent.created_at >= (ist_start - IST_OFFSET),
+            AnalyticsEvent.created_at < (ist_end - IST_OFFSET),
+        )
+    elif clean_period == "month":
+        try:
+            parsed_m = datetime.strptime(raw_date, "%Y-%m") if raw_date else datetime(today_date.year, today_date.month, 1)
+            y, m = parsed_m.year, parsed_m.month
+        except ValueError:
+            y, m = today_date.year, today_date.month
+        active_date_value = f"{y:04d}-{m:02d}"
+        ist_start = datetime(y, m, 1)
+        ist_end = datetime(y + 1, 1, 1) if m == 12 else datetime(y, m + 1, 1)
+        log_q = log_q.filter(
+            AnalyticsEvent.created_at >= (ist_start - IST_OFFSET),
+            AnalyticsEvent.created_at < (ist_end - IST_OFFSET),
+        )
+    elif clean_period == "year":
+        try:
+            y = int(raw_date[:4]) if raw_date else today_date.year
+            if y < 2020 or y > 2100:
+                y = today_date.year
+        except ValueError:
+            y = today_date.year
+        active_date_value = str(y)
+        ist_start = datetime(y, 1, 1)
+        ist_end = datetime(y + 1, 1, 1)
+        log_q = log_q.filter(
+            AnalyticsEvent.created_at >= (ist_start - IST_OFFSET),
+            AnalyticsEvent.created_at < (ist_end - IST_OFFSET),
+        )
+
+    total_logs_count = log_q.count()
+    log_rows = (
+        log_q.order_by(AnalyticsEvent.created_at.desc())
+        .offset(safe_offset)
+        .limit(safe_limit)
+        .all()
+    )
+
     recent_logs = []
-    for ev in events[:safe_limit]:
+    for ev in log_rows:
         ist_dt = (ev.created_at or now_utc) + IST_OFFSET
         recent_logs.append({
             "id": ev.id,
@@ -2787,7 +2860,7 @@ def get_admin_analytics(
             "email": ev.user_email or "Visitor",
             "device": ev.device_type or "-",
             "browser": ev.browser or "-",
-            "time": ist_dt.strftime("%d %b, %I:%M %p"),
+            "time": ist_dt.strftime("%d %b %Y, %I:%M %p"),
         })
 
     range_labels = {
@@ -2796,6 +2869,7 @@ def get_admin_analytics(
         30: "Last 1 Month",
         60: "Last 2 Months",
         90: "Last 3 Months",
+        365: "Last 1 Year",
     }
 
     return {
@@ -2822,6 +2896,14 @@ def get_admin_analytics(
         "browser_stats": [{"name": k, "count": v} for k, v in browser_counts.items()],
         "top_items": top_items,
         "recent_logs": recent_logs,
+        "activity_meta": {
+            "period": clean_period,
+            "date": active_date_value,
+            "total": total_logs_count,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "has_more": (safe_offset + len(recent_logs)) < total_logs_count,
+        },
     }
 
 
