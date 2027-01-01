@@ -1301,6 +1301,7 @@ def resolve_expected_price(db: Session, item_type: str, item_title: str) -> int:
 
 
 @app.get("/api/pricing/yearly")
+@app.get("/api/pricing/current")
 def get_yearly_pricing():
     return get_yearly_pricing_state()
 
@@ -1312,6 +1313,7 @@ class CreateOrderRequest(BaseModel):
     amount: Optional[int] = None  # Ignored — server enforces tamper-proof price
 
 
+@app.post("/api/payment/create-order")
 @app.post("/api/payment/create-order/")
 def create_payment_order(data: CreateOrderRequest, db: Session = Depends(get_db)):
     try:
@@ -1353,6 +1355,7 @@ class VerifyPaymentRequest(BaseModel):
     item_type: str
 
 
+@app.post("/api/payment/verify")
 @app.post("/api/payment/verify/")
 def verify_payment(data: VerifyPaymentRequest, db: Session = Depends(get_db)):
     try:
